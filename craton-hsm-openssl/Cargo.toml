@@ -33,18 +33,6 @@ parking_lot = "=0.12.3"
 # the gcm_counter.rs file header.
 tempfile = "=3.19.1"
 
-[target.'cfg(windows)'.dependencies]
-# Used to call `GetFileInformationByHandle` for a stable file-identity tuple
-# (volume serial + 64-bit NTFS file index). We avoid `std::os::windows::fs::
-# MetadataExt::file_index`, which is unstable (`windows_by_handle` feature)
-# and only available on nightly. `windows-sys` 0.61 is already pinned by the
-# `craton-hsm-cng` sibling crate; keep the major in sync to share the
-# compiled artifact in the workspace target dir.
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Storage_FileSystem",
-] }
-
 [dev-dependencies]
 # tempfile is a regular (non-dev) dependency above; nothing else is needed here.
 
