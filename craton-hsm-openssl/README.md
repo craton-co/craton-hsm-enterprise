@@ -84,11 +84,13 @@ M2 hardening pass):
    stored on a network filesystem where path canonicalisation drifts).
    A malformed value is ignored with a warning and falls through to (2).
 2. Otherwise the key is `SHA-256("craton-hsm-gcm-counter-v2" || "\0path:"
-   || canonicalised_path || "\0id:" || device_id || inode)`. Canonicalising
-   the path means a journal written through a symlink and re-opened through
-   the resolved target still validates. On platforms where `canonicalize`
-   fails (file does not yet exist) the un-canonicalised path is used and
-   the file-identity component is omitted.
+   || canonicalised_path)`. Canonicalising the path means a journal written
+   through a symlink and re-opened through the resolved target still
+   validates. When the journal does not exist yet, the parent directory is
+   canonicalised and the file name re-attached, so the key is the same
+   before and after the file is created. The key deliberately carries no
+   inode/file-id: every flush replaces the file by rename, so an
+   identity-bound key would fail verification on the next start.
 3. v1 journals (`SHA-256("craton-hsm-gcm-counter-v1" || path_bytes)`) are
    accepted transparently for backward compatibility and rewritten with a
    v2 footer on the next flush.

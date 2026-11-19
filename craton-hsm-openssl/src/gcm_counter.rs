@@ -60,9 +60,11 @@
 //!
 //! # MAC key derivation
 //!
-//! HMAC-SHA256 key = `SHA-256("craton-hsm-gcm-counter-v2" || domain-separated
-//! (canonicalised path, inode/file-index))`. Stable across restarts for a
-//! given file identity (so we can integrity-check after a crash) but
+//! HMAC-SHA256 key = `SHA-256("craton-hsm-gcm-counter-v2" || "\0path:" ||
+//! canonicalised path)`. Path only, never inode/file-index: each flush
+//! replaces the file by rename, so an identity-bound key could not verify
+//! after a restart. Stable across restarts (so we can integrity-check after
+//! a crash) but
 //! forgeable by anyone with local filesystem access. This is the right
 //! trade-off for a counter file that lives in the same protected data
 //! directory as the keys: the MAC guards against accidental corruption /
@@ -1144,39 +1146,38 @@ fn derive_mac_key(path: &Path) -> [u8; 32] {
             );
         }
     }
-    // M2: canonicalise the path and, if the file already exists, incorporate
-    // the OS-level file identity (inode on unix, file-index on windows).
-    // This means two symlinks to the same underlying file derive the *same*
-    // MAC key, so a journal written via one path validates when re-opened
-    // via the other — and spoofing via a different file (even with the
-    // same user-visible name) is caught by the integrity check.
-    //
-    // Errors from `canonicalize` (file does not yet exist on first run,
-    // permission denied, etc.) fall back to the supplied path. In that mode
-    // we get no cross-symlink equivalence — historical behaviour.
+    // M2: canonicalise the path so two symlinks to the same file derive the
+    // same key. Path only, no inode/file-id: the key must be identical before
+    // the journal exists and after it is created, and every flush replaces the
+    // file by rename (new inode), so an identity-bound key failed every restart.
     derive_mac_key_v2(path)
 }
 
-/// v2 MAC-key derivation (canonicalised path + inode/file-id). See
-/// [`derive_mac_key`] for the tradeoff discussion.
+/// v2 MAC-key derivation (canonicalised path). See [`derive_mac_key`].
 fn derive_mac_key_v2(path: &Path) -> [u8; 32] {
-    let (canon_bytes, id_bytes): (Vec<u8>, Option<Vec<u8>>) = match std::fs::canonicalize(path) {
-        Ok(canon) => {
-            let id = fs_file_identity(&canon);
-            (canon.as_os_str().to_string_lossy().as_bytes().to_vec(), id)
-        }
-        Err(_) => (path.as_os_str().to_string_lossy().as_bytes().to_vec(), None),
-    };
-
+    let canon = canonicalize_for_mac_key(path);
     let mut h = Sha256::new();
     h.update(b"craton-hsm-gcm-counter-v2");
     h.update(b"\x00path:");
-    h.update(&canon_bytes);
-    if let Some(id) = id_bytes {
-        h.update(b"\x00id:");
-        h.update(&id);
-    }
+    h.update(canon.as_os_str().to_string_lossy().as_bytes());
     h.finalize().into()
+}
+
+/// Canonical form of `path` whether or not the leaf exists yet: the full
+/// path if it resolves, else the canonical parent joined with the file name,
+/// else the raw path.
+fn canonicalize_for_mac_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                return canon_parent.join(name);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 /// v1 MAC-key derivation — retained ONLY for transparent upgrade of
@@ -1186,100 +1187,6 @@ fn derive_mac_key_v1(path: &Path) -> [u8; 32] {
     h.update(b"craton-hsm-gcm-counter-v1");
     h.update(path.as_os_str().to_string_lossy().as_bytes());
     h.finalize().into()
-}
-
-#[cfg(unix)]
-fn fs_file_identity(path: &Path) -> Option<Vec<u8>> {
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::metadata(path).ok()?;
-    let mut out = Vec::with_capacity(16);
-    out.extend_from_slice(&md.dev().to_le_bytes());
-    out.extend_from_slice(&md.ino().to_le_bytes());
-    Some(out)
-}
-
-#[cfg(windows)]
-fn fs_file_identity(path: &Path) -> Option<Vec<u8>> {
-    // We want a stable identity tuple for the file (volume + file index)
-    // that survives renames/moves on the same volume, mirroring the
-    // (dev, ino) pair on Unix.
-    //
-    // `std::os::windows::fs::MetadataExt::file_index()` would give us the
-    // 64-bit NTFS index, but it lives behind the unstable
-    // `windows_by_handle` feature and therefore only compiles on nightly.
-    // To stay on stable Rust we open the file and call the Win32
-    // `GetFileInformationByHandle` directly, which is the API
-    // `MetadataExt::file_index` itself wraps.
-    //
-    // Returned byte layout (little-endian, 16 bytes total):
-    //   [0..4]   dwVolumeSerialNumber  (u32 LE)
-    //   [4..8]   nFileIndexHigh        (u32 LE)
-    //   [8..12]  nFileIndexLow         (u32 LE)
-    //   [12..16] reserved zero padding (keeps the blob a round 16 bytes
-    //            and gives us room for future extension without breaking
-    //            v2 MAC-key derivation).
-    //
-    // **Integrity-binding caveat:** when the underlying filesystem does
-    // not expose a unique file index (ReFS, some network mounts, or
-    // handle types that reject GetFileInformationByHandle), the fallback
-    // produces a constant all-zero blob. Two distinct journal files on
-    // such a filesystem with the same canonical path representation
-    // would then derive the same MAC key, weakening the integrity
-    // binding to path-only. A one-shot warning at construction alerts
-    // the operator (see `warn_windows_file_identity_degraded`).
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-
-    // Read-only open is sufficient for GetFileInformationByHandle and
-    // does not require write or delete access on the target path.
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: `info` is fully written by `GetFileInformationByHandle` on
-    // success; on failure we discard it and emit the degraded warning.
-    // The handle comes from `File::open` above and remains live for the
-    // duration of the call because `file` is not dropped until after the
-    // unsafe block.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
-    if ok == 0 {
-        // Win32 returns 0 on failure. Warn once so the operator knows
-        // integrity-binding has degraded to path-only, then emit the
-        // 16-byte all-zero blob so downstream length expectations are
-        // still met.
-        warn_windows_file_identity_degraded(path);
-        return Some(vec![0u8; 16]);
-    }
-
-    let mut out = Vec::with_capacity(16);
-    out.extend_from_slice(&info.dwVolumeSerialNumber.to_le_bytes());
-    out.extend_from_slice(&info.nFileIndexHigh.to_le_bytes());
-    out.extend_from_slice(&info.nFileIndexLow.to_le_bytes());
-    out.extend_from_slice(&[0u8; 4]); // reserved
-    Some(out)
-}
-
-/// One-shot warning emitted when `file_index()` returns no NTFS file index —
-/// typically on ReFS or some network mounts. Integrity-binding falls back
-/// to a path-only key derivation in that case (see `fs_file_identity`).
-#[cfg(windows)]
-fn warn_windows_file_identity_degraded(path: &Path) {
-    static WARNED: OnceLock<()> = OnceLock::new();
-    WARNED.get_or_init(|| {
-        tracing::warn!(
-            target: "craton_hsm_openssl::gcm",
-            path = %path.display(),
-            "Windows file_index() unavailable for GCM journal — integrity-binding falls \
-             back to path-only key derivation; rotate the journal if the underlying \
-             file system identity changes"
-        );
-    });
-}
-
-#[cfg(not(any(unix, windows)))]
-fn fs_file_identity(_path: &Path) -> Option<Vec<u8>> {
-    None
 }
 
 /// 256-entry lookup table for byte-to-two-hex-chars encoding (audit L1).

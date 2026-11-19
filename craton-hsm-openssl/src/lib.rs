@@ -384,6 +384,17 @@ pub fn reset_gcm_counter(key: &[u8]) {
     AES_GCM_COUNTERS.remove(&fp);
 }
 
+/// Add the journal's persisted ceiling to every count the in-memory fallback
+/// took before the journal was installed. Those entries were seeded from the
+/// fallback (0), and `check_gcm_usage` only hydrates on first insert, so
+/// without this a key the journal holds at 4e9 would get a fresh 2^32 budget.
+fn rehydrate_gcm_counters(persist: &PersistentGcmCounter) {
+    for e in AES_GCM_COUNTERS.iter() {
+        e.value()
+            .fetch_add(persist.persisted_state(e.key()).0, Ordering::AcqRel);
+    }
+}
+
 /// Trim the GCM counter map to at most `max_entries` non-poison entries.
 ///
 /// Poison entries are never removed. If the map already contains more poison
@@ -513,7 +524,9 @@ impl OpenSslBackend {
         let counter = PersistentGcmCounter::file_backed(path.as_ref().to_path_buf())?;
         // Best-effort install; if another call beat us to it, we still
         // return a valid backend bound to the existing counter.
-        let _ = gcm_counter::install(counter);
+        if gcm_counter::install(counter).is_ok() {
+            rehydrate_gcm_counters(gcm_counter::current());
+        }
         Ok(Self)
     }
 
@@ -1973,6 +1986,26 @@ mod tests {
         assert!(aes_cipher(16, AesMode::Cbc).is_ok());
         assert!(aes_cipher(24, AesMode::Cbc).is_ok());
         assert!(aes_cipher(32, AesMode::Cbc).is_ok());
+    }
+
+    #[test]
+    fn installing_journal_after_fallback_use_keeps_journal_budget() {
+        let _g = lock_gcm_state();
+        clear_gcm_state();
+        let key = [0x66u8; 32];
+        let fp = key_fingerprint(&key);
+        // Encrypt before any journal is installed: the in-memory fallback counts it.
+        check_gcm_usage(&key).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = PersistentGcmCounter::file_backed(dir.path().join("j")).unwrap();
+        journal.record_advance(&fp, 4_000_000_000).unwrap();
+        let (ceiling, _) = journal.persisted_state(&fp);
+
+        rehydrate_gcm_counters(&journal);
+        let count = AES_GCM_COUNTERS.get(&fp).unwrap().load(Ordering::Acquire);
+        assert_eq!(count, ceiling + 1);
+        clear_gcm_state();
     }
 
     // ----- M2: race resolution under CAS loop ----------------------------
