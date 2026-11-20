@@ -137,6 +137,12 @@ pub trait RaftStorage: Send + Sync + 'static {
     /// Must durably commit before returning.
     fn truncate_log_after(&self, after: u64) -> StorageResult<()>;
 
+    /// Drop all entries with `index <= through` (they are covered by a
+    /// snapshot).  Entries after `through` are kept.
+    ///
+    /// Must durably commit before returning.
+    fn purge_log_through(&self, through: u64) -> StorageResult<()>;
+
     /// Persist a snapshot.
     fn save_snapshot(&self, snapshot: &PersistedSnapshot) -> StorageResult<()>;
 
@@ -358,6 +364,11 @@ impl RaftStorage for InMemoryStorage {
     fn truncate_log_after(&self, after: u64) -> StorageResult<()> {
         let mut g = self.inner.lock();
         g.log.retain(|e| e.index <= after);
+        Ok(())
+    }
+
+    fn purge_log_through(&self, through: u64) -> StorageResult<()> {
+        self.inner.lock().log.retain(|e| e.index > through);
         Ok(())
     }
 
@@ -736,6 +747,53 @@ impl FileStorage {
         sync_parent_dir(path);
         Ok(())
     }
+
+    /// Rewrite `log.jsonl` and its sidecar `.idx` from a full scan, keeping
+    /// only entries whose index satisfies `keep`.  Caller holds `write_lock`.
+    fn rewrite_log_keeping(&self, keep: impl Fn(u64) -> bool) -> StorageResult<()> {
+        let path = self.log_path();
+        let idx_path = self.log_idx_path();
+        let all = {
+            let content =
+                std::fs::read_to_string(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+            let mut entries = Vec::new();
+            for line in content.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                if line.len() > MAX_LOG_ENTRY_BYTES {
+                    return Err(StorageError::Codec(format!(
+                        "log entry exceeds MAX_LOG_ENTRY_BYTES ({} > {})",
+                        line.len(),
+                        MAX_LOG_ENTRY_BYTES
+                    )));
+                }
+                let entry: LogEntry =
+                    serde_json::from_str(line).map_err(|e| StorageError::Codec(e.to_string()))?;
+                if keep(entry.index) {
+                    entries.push(entry);
+                }
+            }
+            entries
+        };
+        let mut buf = String::new();
+        let mut idx_buf: Vec<u8> = Vec::with_capacity(all.len() * LOG_INDEX_RECORD_LEN);
+        for entry in &all {
+            let line =
+                serde_json::to_string(entry).map_err(|e| StorageError::Codec(e.to_string()))?;
+            let start_offset = buf.len() as u64;
+            buf.push_str(&line);
+            buf.push('\n');
+            idx_buf.extend_from_slice(&entry.index.to_le_bytes());
+            idx_buf.extend_from_slice(&entry.term.value().to_le_bytes());
+            idx_buf.extend_from_slice(&start_offset.to_le_bytes());
+        }
+        Self::write_atomic(&path, buf.as_bytes())?;
+        // Rebuild the .idx atomically too so a crash mid-rebuild leaves
+        // either the old or the new index, never a torn half-write.
+        Self::write_atomic(&idx_path, &idx_buf)?;
+        Ok(())
+    }
 }
 
 impl RaftStorage for FileStorage {
@@ -915,46 +973,15 @@ impl RaftStorage for FileStorage {
         // Slow path: rebuild both files from a full log scan.  Also
         // rebuilds the .idx so subsequent truncates take the fast
         // path.
-        let all = {
-            let content =
-                std::fs::read_to_string(&path).map_err(|e| StorageError::Io(e.to_string()))?;
-            let mut entries = Vec::new();
-            for line in content.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                if line.len() > MAX_LOG_ENTRY_BYTES {
-                    return Err(StorageError::Codec(format!(
-                        "log entry exceeds MAX_LOG_ENTRY_BYTES ({} > {})",
-                        line.len(),
-                        MAX_LOG_ENTRY_BYTES
-                    )));
-                }
-                let entry: LogEntry =
-                    serde_json::from_str(line).map_err(|e| StorageError::Codec(e.to_string()))?;
-                if entry.index <= after {
-                    entries.push(entry);
-                }
-            }
-            entries
-        };
-        let mut buf = String::new();
-        let mut idx_buf: Vec<u8> = Vec::with_capacity(all.len() * LOG_INDEX_RECORD_LEN);
-        for entry in &all {
-            let line =
-                serde_json::to_string(entry).map_err(|e| StorageError::Codec(e.to_string()))?;
-            let start_offset = buf.len() as u64;
-            buf.push_str(&line);
-            buf.push('\n');
-            idx_buf.extend_from_slice(&entry.index.to_le_bytes());
-            idx_buf.extend_from_slice(&entry.term.value().to_le_bytes());
-            idx_buf.extend_from_slice(&start_offset.to_le_bytes());
+        self.rewrite_log_keeping(|index| index <= after)
+    }
+
+    fn purge_log_through(&self, through: u64) -> StorageResult<()> {
+        let _g = self.write_lock.lock();
+        if !self.log_path().exists() {
+            return Ok(());
         }
-        Self::write_atomic(&path, buf.as_bytes())?;
-        // Rebuild the .idx atomically too so a crash mid-rebuild leaves
-        // either the old or the new index, never a torn half-write.
-        Self::write_atomic(&idx_path, &idx_buf)?;
-        Ok(())
+        self.rewrite_log_keeping(|index| index > through)
     }
 
     /// Persist a snapshot with an authenticated footer.
@@ -1239,6 +1266,28 @@ mod tests {
             index,
             command: RaftCommand::Noop,
         }
+    }
+
+    #[test]
+    fn purge_log_through_keeps_suffix_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileStorage::open(dir.path()).unwrap();
+        s.append_log(&(1..=10).map(|i| entry(1, i)).collect::<Vec<_>>())
+            .unwrap();
+        s.purge_log_through(5).unwrap();
+        let s = FileStorage::open(dir.path()).unwrap();
+        let idx: Vec<u64> = s.load_log().unwrap().iter().map(|e| e.index).collect();
+        assert_eq!(idx, vec![6, 7, 8, 9, 10]);
+        // The sidecar index still drives truncation correctly.
+        s.truncate_log_after(7).unwrap();
+        let idx: Vec<u64> = s.load_log().unwrap().iter().map(|e| e.index).collect();
+        assert_eq!(idx, vec![6, 7]);
+
+        let m = InMemoryStorage::new();
+        m.append_log(&(1..=3).map(|i| entry(1, i)).collect::<Vec<_>>())
+            .unwrap();
+        m.purge_log_through(2).unwrap();
+        assert_eq!(m.load_log().unwrap().len(), 1);
     }
 
     #[test]

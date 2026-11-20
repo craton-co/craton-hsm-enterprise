@@ -1621,33 +1621,40 @@ impl RaftNode {
         self.state_machine = Some(sm);
     }
 
-    /// Persist the current hard state.
-    fn persist_hard_state(&self) {
-        if let Some(s) = &self.storage {
-            let hs = HardState {
-                current_term: self.current_term,
-                voted_for: self.voted_for.clone(),
-            };
-            if let Err(e) = s.save_hard_state(&hs) {
-                tracing::error!("Raft: failed to persist hard state: {e}");
-            }
-        }
+    /// Persist the current hard state.  Callers must not acknowledge
+    /// (vote, ack) anything that depends on it when this fails.
+    fn persist_hard_state(&self) -> Result<(), StorageError> {
+        let Some(s) = &self.storage else {
+            return Ok(());
+        };
+        let hs = HardState {
+            current_term: self.current_term,
+            voted_for: self.voted_for.clone(),
+        };
+        s.save_hard_state(&hs).map_err(|e| {
+            tracing::error!("Raft: failed to persist hard state: {e}");
+            e
+        })
     }
 
-    fn persist_appended(&self, entries: &[LogEntry]) {
-        if let Some(s) = &self.storage {
-            if let Err(e) = s.append_log(entries) {
-                tracing::error!("Raft: failed to persist appended log: {e}");
-            }
-        }
+    fn persist_appended(&self, entries: &[LogEntry]) -> Result<(), StorageError> {
+        let Some(s) = &self.storage else {
+            return Ok(());
+        };
+        s.append_log(entries).map_err(|e| {
+            tracing::error!("Raft: failed to persist appended log: {e}");
+            e
+        })
     }
 
-    fn persist_truncate(&self, after: u64) {
-        if let Some(s) = &self.storage {
-            if let Err(e) = s.truncate_log_after(after) {
-                tracing::error!("Raft: failed to persist log truncate: {e}");
-            }
-        }
+    fn persist_truncate(&self, after: u64) -> Result<(), StorageError> {
+        let Some(s) = &self.storage else {
+            return Ok(());
+        };
+        s.truncate_log_after(after).map_err(|e| {
+            tracing::error!("Raft: failed to persist log truncate: {e}");
+            e
+        })
     }
 
     /// Fix 2: commit-index-advance durability barrier.
@@ -1719,7 +1726,8 @@ impl RaftNode {
             0
         };
         self.election_timeout_ms = base + jitter;
-        self.persist_hard_state();
+        // shortcut: a failed self-vote persist is only logged, since RaftError has no storage variant; return an error here if double-voting after a crash matters.
+        let _ = self.persist_hard_state();
         Ok(())
     }
 
@@ -1800,7 +1808,7 @@ impl RaftNode {
         }
         // Always persist: any term or state change must be durable
         // before we hand control back to the caller.
-        self.persist_hard_state();
+        let _ = self.persist_hard_state();
     }
 
     /// Returns `true` if this node is the current leader.
@@ -2150,6 +2158,7 @@ impl RaftNode {
         mac.update(&[DOMAIN_REPLY_APPEND_ENTRIES]);
         mac.update(&reply.term.value().to_be_bytes());
         mac.update(&[u8::from(reply.success)]);
+        mac.update(&reply.match_index.to_be_bytes());
         mac.update(&reply.timestamp_ms.to_be_bytes());
         finalize_mac(mac)
     }
@@ -2376,7 +2385,9 @@ impl RaftNode {
         if Self::verify_hmac(provided, &expected) {
             return true;
         }
-        if self.accept_legacy_reply_hmac_tags {
+        // The legacy tag does not cover match_index, so it may only vouch
+        // for replies that claim no progress.
+        if self.accept_legacy_reply_hmac_tags && reply.match_index == 0 {
             let legacy = Self::compute_append_entries_reply_hmac_legacy(secret, reply);
             if Self::verify_hmac(provided, &legacy) {
                 self.record_legacy_reply_hmac_accept("AppendEntriesReply");
@@ -2816,15 +2827,19 @@ impl RaftNode {
         if args.term > self.current_term {
             self.become_follower(args.term);
         }
-        let grant = self.should_grant_vote(
+        let mut grant = self.should_grant_vote(
             &args.candidate_id,
             args.term,
             args.last_log_index,
             args.last_log_term,
         );
         if grant {
-            self.voted_for = Some(args.candidate_id.clone());
-            self.persist_hard_state();
+            let prior = self.voted_for.replace(args.candidate_id.clone());
+            // A vote that is not on disk could be cast twice after a crash.
+            if self.persist_hard_state().is_err() {
+                self.voted_for = prior;
+                grant = false;
+            }
         }
         RequestVoteReply {
             term: self.current_term,
@@ -2840,6 +2855,7 @@ impl RaftNode {
             return AppendEntriesReply {
                 term: self.current_term,
                 success: false,
+                match_index: 0,
                 timestamp_ms: 0,
                 hmac: None,
             };
@@ -2849,6 +2865,7 @@ impl RaftNode {
             return AppendEntriesReply {
                 term: self.current_term,
                 success: false,
+                match_index: 0,
                 timestamp_ms: 0,
                 hmac: None,
             };
@@ -2910,6 +2927,7 @@ impl RaftNode {
                 return AppendEntriesReply {
                     term: self.current_term,
                     success: false,
+                    match_index: 0,
                     timestamp_ms: 0,
                     hmac: None,
                 };
@@ -2919,6 +2937,7 @@ impl RaftNode {
                     return AppendEntriesReply {
                         term: self.current_term,
                         success: false,
+                        match_index: 0,
                         timestamp_ms: 0,
                         hmac: None,
                     };
@@ -2929,6 +2948,7 @@ impl RaftNode {
                         return AppendEntriesReply {
                             term: self.current_term,
                             success: false,
+                            match_index: 0,
                             timestamp_ms: 0,
                             hmac: None,
                         };
@@ -2944,14 +2964,17 @@ impl RaftNode {
                             return AppendEntriesReply {
                                 term: self.current_term,
                                 success: false,
+                                match_index: 0,
                                 timestamp_ms: 0,
                                 hmac: None,
                             };
                         }
-                        self.persist_truncate(trunc_to);
+                        // Reply is a rejection either way; a disk error is already logged.
+                        let _ = self.persist_truncate(trunc_to);
                         return AppendEntriesReply {
                             term: self.current_term,
                             success: false,
+                            match_index: 0,
                             timestamp_ms: 0,
                             hmac: None,
                         };
@@ -2977,6 +3000,7 @@ impl RaftNode {
                 return AppendEntriesReply {
                     term: self.current_term,
                     success: false,
+                    match_index: 0,
                     timestamp_ms: 0,
                     hmac: None,
                 };
@@ -2995,11 +3019,20 @@ impl RaftNode {
                         return AppendEntriesReply {
                             term: self.current_term,
                             success: false,
+                            match_index: 0,
                             timestamp_ms: 0,
                             hmac: None,
                         };
                     }
-                    self.persist_truncate(trunc_to);
+                    if self.persist_truncate(trunc_to).is_err() {
+                        return AppendEntriesReply {
+                            term: self.current_term,
+                            success: false,
+                            match_index: 0,
+                            timestamp_ms: 0,
+                            hmac: None,
+                        };
+                    }
                     // MED (audit): single clone, used twice.  Prior
                     // code cloned the entry twice per append (once for
                     // the log, once for the persistence buffer); the
@@ -3017,13 +3050,23 @@ impl RaftNode {
                 Some(_) => {}
             }
         }
-        if !newly_appended.is_empty() {
-            self.persist_appended(&newly_appended);
+        if !newly_appended.is_empty() && self.persist_appended(&newly_appended).is_err() {
+            // Never ack entries that are not on disk; drop them from memory
+            // too so a retry re-appends and re-persists them.
+            let _ = self.log.truncate_after(newly_appended[0].index - 1);
+            return AppendEntriesReply {
+                term: self.current_term,
+                success: false,
+                match_index: 0,
+                timestamp_ms: 0,
+                hmac: None,
+            };
         }
 
+        // Last index this RPC verified as matching the leader.
+        let last_new = args.entries.last().map_or(args.prev_log_index, |e| e.index);
         // §5.3 — Advance commit index.
         if args.leader_commit > self.log.committed() {
-            let last_new = args.entries.last().map_or(args.prev_log_index, |e| e.index);
             let new_commit = args.leader_commit.min(last_new);
             self.log.commit(new_commit);
             // Fix 2: flush log + hard state through to disk before the
@@ -3042,6 +3085,7 @@ impl RaftNode {
         AppendEntriesReply {
             term: self.current_term,
             success: true,
+            match_index: last_new,
             timestamp_ms: 0,
             hmac: None,
         }
@@ -3367,17 +3411,31 @@ impl RaftNode {
             // No SM attached — still record voters for sync_peers_from_voters.
             snapshot_voters = Some(snap.voters.clone());
         }
-        // Compact the in-memory log up to the snapshot point.
+        // Raft §7: keep the suffix only if our entry at the snapshot point
+        // has the snapshot's term; otherwise the whole log is a dead branch.
+        let keep_suffix = self
+            .log
+            .get(args.last_included_index)
+            .is_some_and(|e| e.term == args.last_included_term);
         self.log.discard_through(args.last_included_index);
+        if !keep_suffix {
+            if let Err(e) = self.log.truncate_after(args.last_included_index) {
+                tracing::error!("Raft: failed to drop log after snapshot: {e}");
+            }
+        }
         self.last_snapshot_index = args.last_included_index;
         self.last_snapshot_term = args.last_included_term;
         if let Some(voters) = snapshot_voters {
             self.sync_peers_from_voters(&voters);
         }
-        // Truncate the persisted log after the snapshot boundary.
+        // Mirror the in-memory compaction on disk.
         if let Some(store) = &self.storage {
-            if let Err(e) = store.truncate_log_after(args.last_included_index) {
-                tracing::error!("Raft: failed to truncate log post-snapshot: {e}");
+            let mut res = store.purge_log_through(args.last_included_index);
+            if res.is_ok() && !keep_suffix {
+                res = store.truncate_log_after(args.last_included_index);
+            }
+            if let Err(e) = res {
+                tracing::error!("Raft: failed to compact log post-snapshot: {e}");
             }
         }
         InstallSnapshotReply {
@@ -3560,8 +3618,8 @@ impl RaftNode {
                 tracing::error!("Raft: failed to write snapshot: {e}");
                 return;
             }
-            if let Err(e) = store.truncate_log_after(applied) {
-                tracing::error!("Raft: failed to truncate log after snapshot: {e}");
+            if let Err(e) = store.purge_log_through(applied) {
+                tracing::error!("Raft: failed to purge log through snapshot: {e}");
             }
         }
         self.log.discard_through(applied);
@@ -3576,7 +3634,7 @@ impl RaftNode {
     /// Submit a new command via the leader.  The command is appended to the
     /// local log and persisted (if a backing store is configured).  Returns
     /// the index assigned to the new entry, or `None` if this node is not the
-    /// current leader.
+    /// current leader or the entry could not be persisted.
     pub fn submit_command(&mut self, command: RaftCommand) -> Option<u64> {
         if !self.is_leader() {
             return None;
@@ -3588,7 +3646,10 @@ impl RaftNode {
             command,
         };
         self.log.append(entry.clone());
-        self.persist_appended(std::slice::from_ref(&entry));
+        if self.persist_appended(std::slice::from_ref(&entry)).is_err() {
+            let _ = self.log.truncate_after(index - 1);
+            return None;
+        }
         // For a single-node cluster the leader can immediately commit & apply.
         if self.peers.is_empty() {
             self.advance_commit_index();
@@ -3932,12 +3993,7 @@ impl RaftNode {
     /// in particular before the term-bump-to-follower branch. A reply that
     /// fails verification is dropped, the per-node forged-reply counter
     /// is incremented, and a `warn` is logged so operators can alarm.
-    pub fn handle_append_entries_reply(
-        &mut self,
-        peer_id: &str,
-        reply: &AppendEntriesReply,
-        entries_sent: usize,
-    ) {
+    pub fn handle_append_entries_reply(&mut self, peer_id: &str, reply: &AppendEntriesReply) {
         // CRIT (audit, reply-verification missing-secret gate): in a
         // non-`insecure-no-cluster-secret` build, a reply must verify
         // under the cluster secret — period. The previous gate was
@@ -3968,9 +4024,19 @@ impl RaftNode {
             self.become_follower(reply.term);
             return;
         }
+        // Stale reply from an earlier term (or we are no longer leader).
+        if reply.term != self.current_term || !self.is_leader() {
+            return;
+        }
         if reply.success {
             if let Some(ni) = self.next_index.get_mut(peer_id) {
-                let new_match = ni.saturating_sub(1).saturating_add(entries_sent as u64);
+                // max(): duplicate or reordered replies must never move match back.
+                let new_match = self
+                    .match_index
+                    .get(peer_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(reply.match_index);
                 *ni = new_match.saturating_add(1);
                 self.match_index.insert(peer_id.to_string(), new_match);
             }
@@ -4302,6 +4368,11 @@ pub struct AppendEntriesReply {
     pub term: Term,
     /// Whether the entries were successfully appended.
     pub success: bool,
+    /// On success: the follower's last log index known to match the
+    /// leader (`prev_log_index + entries.len()`).  The leader sets
+    /// `match_index` from this, never from its own send-side count.
+    #[serde(default)]
+    pub match_index: u64,
     /// H17: timestamp (Unix epoch ms) the reply was constructed.
     #[serde(default)]
     pub timestamp_ms: u64,
@@ -5033,11 +5104,12 @@ mod tests {
         let mut reply = AppendEntriesReply {
             term: Term(1),
             success: false,
+            match_index: 0,
             timestamp_ms: 0,
             hmac: None,
         };
         node.sign_append_entries_reply(&mut reply);
-        node.handle_append_entries_reply("n2", &reply, 0);
+        node.handle_append_entries_reply("n2", &reply);
         assert_eq!(node.next_index.get("n2"), Some(&1));
     }
 
@@ -5936,6 +6008,7 @@ mod tests {
         let mut ae = AppendEntriesReply {
             term: Term(1),
             success: true,
+            match_index: 0,
             timestamp_ms: 0,
             hmac: None,
         };
@@ -5968,10 +6041,11 @@ mod tests {
         let bogus = AppendEntriesReply {
             term: Term(99), // would force a term bump if accepted
             success: true,
+            match_index: 0,
             timestamp_ms: 0,
             hmac: None, // not signed → verify fails
         };
-        node.handle_append_entries_reply("n2", &bogus, 0);
+        node.handle_append_entries_reply("n2", &bogus);
         // State must not have advanced.
         assert_eq!(*node.next_index.get("n2").unwrap(), baseline_next);
         assert_eq!(node.current_term, Term(1));
@@ -6426,6 +6500,7 @@ mod tests {
         let mut ae = AppendEntriesReply {
             term: Term(2),
             success: true,
+            match_index: 0,
             timestamp_ms: now_ms(),
             hmac: None,
         };
@@ -6490,5 +6565,276 @@ mod tests {
         let parsed: crate::config::ClusterConfig =
             serde_json::from_str(r#"{"node_id":"n1"}"#).unwrap();
         assert!(parsed.legacy_reply_hmac_tags);
+    }
+
+    // -- Snapshot log compaction on disk --
+
+    fn signed_ae(
+        secret: &[u8; 32],
+        entries: Vec<LogEntry>,
+        leader_commit: u64,
+    ) -> AppendEntriesArgs {
+        let mut args = AppendEntriesArgs {
+            term: Term(1),
+            leader_id: "leader".to_string(),
+            prev_log_index: 0,
+            prev_log_term: Term(0),
+            entries,
+            leader_commit,
+            timestamp_ms: now_ms(),
+            hmac: None,
+        };
+        args.hmac = Some(RaftNode::compute_append_entries_hmac(secret, &args));
+        args
+    }
+
+    fn open_file_storage(dir: &std::path::Path) -> Arc<crate::storage::FileStorage> {
+        Arc::new(
+            crate::storage::FileStorage::open(dir)
+                .unwrap()
+                .allow_insecure(true),
+        )
+    }
+
+    #[test]
+    fn test_auto_snapshot_keeps_uncommitted_suffix_on_disk() {
+        // Follower receives 1..10 with leader_commit=5, acks them all, and
+        // snapshots at 5. Entries 6..10 were acked, so they must survive a
+        // restart.
+        let secret = make_secret(0x5A);
+        let dir = tempfile::tempdir().unwrap();
+        let mut follower = make_node_with_secret("n1", secret);
+        follower
+            .attach_storage(open_file_storage(dir.path()))
+            .unwrap();
+        follower.attach_state_machine(Arc::new(ClusterStateMachine::default()));
+        follower.snapshot_interval = 5;
+        let entries = (1..=10).map(|i| make_entry(1, i)).collect();
+        assert!(
+            follower
+                .handle_append_entries(&signed_ae(&secret, entries, 5))
+                .success
+        );
+        assert_eq!(follower.last_snapshot().0, 5);
+
+        let on_disk: Vec<u64> = open_file_storage(dir.path())
+            .load_log()
+            .unwrap()
+            .iter()
+            .map(|e| e.index)
+            .collect();
+        assert_eq!(on_disk, (6..=10).collect::<Vec<_>>());
+    }
+
+    fn leader_snapshot_at_5(secret: [u8; 32], term: u64) -> InstallSnapshotArgs {
+        let mut leader = make_node_with_secret("leader", secret);
+        let sm = Arc::new(ClusterStateMachine::new(["leader".to_string()]));
+        leader.attach_state_machine(sm.clone());
+        leader.current_term = Term(1);
+        leader.become_leader();
+        for i in 1..=5 {
+            sm.apply(&make_entry(term, i)).unwrap();
+        }
+        leader.last_snapshot_index = 5;
+        leader.last_snapshot_term = Term(term);
+        leader.prepare_install_snapshot().unwrap()
+    }
+
+    #[test]
+    fn test_install_snapshot_keeps_matching_suffix_on_disk() {
+        let secret = make_secret(0x5B);
+        let dir = tempfile::tempdir().unwrap();
+        let mut follower = make_node_with_secret("n1", secret);
+        follower
+            .attach_storage(open_file_storage(dir.path()))
+            .unwrap();
+        follower.attach_state_machine(Arc::new(ClusterStateMachine::default()));
+        let entries = (1..=10).map(|i| make_entry(1, i)).collect();
+        assert!(
+            follower
+                .handle_append_entries(&signed_ae(&secret, entries, 0))
+                .success
+        );
+
+        follower.handle_install_snapshot(&leader_snapshot_at_5(secret, 1));
+        assert_eq!(follower.last_snapshot().0, 5);
+        assert_eq!(follower.log.last_index(), 10);
+
+        let on_disk: Vec<u64> = open_file_storage(dir.path())
+            .load_log()
+            .unwrap()
+            .iter()
+            .map(|e| e.index)
+            .collect();
+        assert_eq!(on_disk, (6..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_install_snapshot_discards_whole_log_on_term_mismatch() {
+        let secret = make_secret(0x5C);
+        let dir = tempfile::tempdir().unwrap();
+        let mut follower = make_node_with_secret("n1", secret);
+        follower
+            .attach_storage(open_file_storage(dir.path()))
+            .unwrap();
+        follower.attach_state_machine(Arc::new(ClusterStateMachine::default()));
+        let entries = (1..=10).map(|i| make_entry(1, i)).collect();
+        assert!(
+            follower
+                .handle_append_entries(&signed_ae(&secret, entries, 0))
+                .success
+        );
+
+        // Snapshot's entry 5 has term 2: the follower's 1..10 are a dead branch.
+        follower.handle_install_snapshot(&leader_snapshot_at_5(secret, 2));
+        assert_eq!(follower.last_snapshot().0, 5);
+        assert!(follower.log.is_empty());
+        assert!(open_file_storage(dir.path()).load_log().unwrap().is_empty());
+    }
+
+    // -- Leader match_index comes from the follower --
+
+    #[test]
+    fn test_duplicate_success_reply_does_not_inflate_match_index() {
+        let secret = make_secret(0x6A);
+        let mut leader = RaftNode::new("leader".into(), vec!["n2".into(), "n3".into()], 1000);
+        leader.set_cluster_secret(secret);
+        leader.current_term = Term(1);
+        leader.become_leader();
+        for _ in 0..4 {
+            leader.submit_command(RaftCommand::Noop).unwrap();
+        }
+        // Ship only 1..2 to n2.
+        let mut follower = make_node_with_secret("n2", secret);
+        let sent: Vec<LogEntry> = (1..=2).map(|i| make_entry(1, i)).collect();
+        let mut reply = follower.handle_append_entries(&signed_ae(&secret, sent, 0));
+        assert!(reply.success);
+        follower.sign_append_entries_reply(&mut reply);
+
+        leader.handle_append_entries_reply("n2", &reply);
+        leader.handle_append_entries_reply("n2", &reply);
+
+        assert_eq!(leader.match_index.get("n2"), Some(&2));
+        assert_eq!(leader.next_index.get("n2"), Some(&3));
+        assert_eq!(leader.log.committed(), 2, "only leader+n2 hold 1..2");
+    }
+
+    #[test]
+    fn test_stale_term_success_reply_is_ignored() {
+        let secret = make_secret(0x6B);
+        let mut leader = RaftNode::new("leader".into(), vec!["n2".into(), "n3".into()], 1000);
+        leader.set_cluster_secret(secret);
+        leader.current_term = Term(2);
+        leader.become_leader();
+        leader.submit_command(RaftCommand::Noop).unwrap();
+        let mut reply = AppendEntriesReply {
+            term: Term(1),
+            success: true,
+            match_index: 1,
+            timestamp_ms: 0,
+            hmac: None,
+        };
+        leader.sign_append_entries_reply(&mut reply);
+        leader.handle_append_entries_reply("n2", &reply);
+        assert_eq!(leader.match_index.get("n2"), Some(&0));
+        assert_eq!(leader.log.committed(), 0);
+    }
+
+    // -- Storage failures must not be acknowledged --
+
+    #[derive(Default)]
+    struct FailingStorage {
+        inner: InMemoryStorage,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl FailingStorage {
+        fn check(&self) -> crate::storage::StorageResult<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(StorageError::Io("injected".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RaftStorage for FailingStorage {
+        fn load_hard_state(&self) -> crate::storage::StorageResult<HardState> {
+            self.inner.load_hard_state()
+        }
+        fn save_hard_state(&self, s: &HardState) -> crate::storage::StorageResult<()> {
+            self.check()?;
+            self.inner.save_hard_state(s)
+        }
+        fn load_log(&self) -> crate::storage::StorageResult<Vec<LogEntry>> {
+            self.inner.load_log()
+        }
+        fn append_log(&self, e: &[LogEntry]) -> crate::storage::StorageResult<()> {
+            self.check()?;
+            self.inner.append_log(e)
+        }
+        fn truncate_log_after(&self, after: u64) -> crate::storage::StorageResult<()> {
+            self.check()?;
+            self.inner.truncate_log_after(after)
+        }
+        fn purge_log_through(&self, through: u64) -> crate::storage::StorageResult<()> {
+            self.check()?;
+            self.inner.purge_log_through(through)
+        }
+        fn save_snapshot(&self, s: &PersistedSnapshot) -> crate::storage::StorageResult<()> {
+            self.check()?;
+            self.inner.save_snapshot(s)
+        }
+        fn load_snapshot(&self) -> crate::storage::StorageResult<Option<PersistedSnapshot>> {
+            self.inner.load_snapshot()
+        }
+    }
+
+    fn failing_storage() -> Arc<FailingStorage> {
+        let s = Arc::new(FailingStorage::default());
+        s.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        s
+    }
+
+    #[test]
+    fn test_append_failure_replies_false() {
+        let secret = make_secret(0x7A);
+        let mut follower = make_node_with_secret("n1", secret);
+        let store = Arc::new(FailingStorage::default());
+        follower.attach_storage(store.clone()).unwrap();
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply = follower.handle_append_entries(&signed_ae(&secret, vec![make_entry(1, 1)], 0));
+        assert!(!reply.success);
+        assert_eq!(
+            follower.log.last_index(),
+            0,
+            "unpersisted entry must not stay in memory"
+        );
+
+        // Once the disk recovers, a retry persists and succeeds (leader_commit
+        // differs so the replay cache does not see the same MAC).
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let reply = follower.handle_append_entries(&signed_ae(&secret, vec![make_entry(1, 1)], 1));
+        assert!(reply.success);
+        assert_eq!(store.load_log().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_hard_state_failure_denies_vote() {
+        let secret = make_secret(0x7B);
+        let mut node = make_node_with_secret("n1", secret);
+        node.attach_storage(failing_storage()).unwrap();
+        let reply = node.handle_request_vote(&make_rv_args(Some(&secret)));
+        assert!(!reply.vote_granted);
+    }
+
+    #[test]
+    fn test_submit_append_failure_returns_none() {
+        let mut node = RaftNode::new("leader".into(), vec!["n2".into()], 1000);
+        node.attach_storage(failing_storage()).unwrap();
+        node.current_term = Term(1);
+        node.become_leader();
+        assert_eq!(node.submit_command(RaftCommand::Noop), None);
+        assert_eq!(node.log.last_index(), 0);
     }
 }

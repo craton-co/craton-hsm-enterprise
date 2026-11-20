@@ -185,6 +185,7 @@ fn forged_reply_rejected() {
     let bare = AppendEntriesReply {
         term: Term(2),
         success: true,
+        match_index: 0,
         timestamp_ms: 0,
         hmac: None,
     };
@@ -197,6 +198,7 @@ fn forged_reply_rejected() {
     let forged = AppendEntriesReply {
         term: Term(2),
         success: true,
+        match_index: 0,
         timestamp_ms: 0,
         hmac: Some([0xFFu8; 32]),
     };
@@ -208,7 +210,7 @@ fn forged_reply_rejected() {
     // 3) Driving the public handler with the forged reply must NOT bump
     //    the local term (which would have happened pre-fix).
     let term_before = node.current_term();
-    node.handle_append_entries_reply("n2", &forged, 0);
+    node.handle_append_entries_reply("n2", &forged);
     assert_eq!(
         node.current_term(),
         term_before,
