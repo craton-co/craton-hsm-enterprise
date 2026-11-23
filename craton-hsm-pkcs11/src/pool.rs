@@ -226,7 +226,8 @@ impl Drop for PooledSession {
         for handle in self.cache.drain() {
             let _ = self.session.destroy_object(handle);
         }
-        let _ = self.session.logout();
+        // No C_Logout: login is per application, so it would log out every
+        // other pool on this token. Closing the last session resets login.
     }
 }
 
@@ -282,21 +283,11 @@ impl SessionPool {
             cache_capacity
         };
 
-        let ctx = Pkcs11::new(library_path).map_err(|e| {
-            HsmError::ConfigError(format!(
-                "failed to load PKCS#11 library at {}: {}",
-                library_path.display(),
-                e
-            ))
-        })?;
-
-        ctx.initialize(CInitializeArgs::OsThreads)
-            .map_err(|e| HsmError::ConfigError(format!("C_Initialize failed: {}", e)))?;
+        let ctx = shared_context(library_path)?;
 
         let slot = Slot::try_from(slot_id)
             .map_err(|e| HsmError::ConfigError(format!("invalid slot ID {}: {}", slot_id, e)))?;
 
-        let ctx = Arc::new(ctx);
         let gcm_counters = Arc::new(PoolGcmCounters::new());
         let ctr_counters = Arc::new(PoolCtrCounters::new());
 
@@ -438,6 +429,34 @@ impl SessionPool {
         self.ctr_counters.compact(&live);
         Ok(())
     }
+}
+
+/// One initialised context per library, shared by every pool in the process.
+/// PKCS#11 initialisation is per application and cryptoki finalizes the
+/// library when a context drops, so a second `C_Initialize` (or dropping a
+/// pool's own context) would kill every other pool's sessions. Contexts are
+/// never removed, so the library stays initialised until process exit.
+static CONTEXTS: Mutex<Vec<(std::path::PathBuf, Arc<Pkcs11>)>> = Mutex::new(Vec::new());
+
+fn shared_context(library_path: &std::path::Path) -> HsmResult<Arc<Pkcs11>> {
+    // A bare name the loader resolves (e.g. "libsofthsm2.so") cannot be canonicalised.
+    let key = std::fs::canonicalize(library_path).unwrap_or_else(|_| library_path.to_path_buf());
+    let mut contexts = CONTEXTS.lock();
+    if let Some((_, ctx)) = contexts.iter().find(|(p, _)| *p == key) {
+        return Ok(Arc::clone(ctx));
+    }
+    let ctx = Pkcs11::new(library_path).map_err(|e| {
+        HsmError::ConfigError(format!(
+            "failed to load PKCS#11 library at {}: {}",
+            library_path.display(),
+            e
+        ))
+    })?;
+    ctx.initialize(CInitializeArgs::OsThreads)
+        .map_err(|e| HsmError::ConfigError(format!("C_Initialize failed: {}", e)))?;
+    let ctx = Arc::new(ctx);
+    contexts.push((key, Arc::clone(&ctx)));
+    Ok(ctx)
 }
 
 /// Open a R/W session on `slot` and log in as CKU_USER with `pin`.

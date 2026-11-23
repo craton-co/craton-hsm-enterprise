@@ -17,6 +17,12 @@ cryptoki = "0.7"
 # tokens — Luna, nShield, CloudHSM — reject CKA_VALUE for RSA private keys).
 rsa = { version = "0.9", features = ["sha2"] }
 sha2 = "=0.10.9"
+# ECDH: our public key (for the HKDF info string) and the HKDF itself, so the
+# token's raw Z is post-processed exactly as core's software ECDH does.
+hkdf = { workspace = true }
+p256 = { version = "=0.13.2", features = ["ecdh"] }
+p384 = { version = "=0.13.1", features = ["ecdh"] }
+p521 = { version = "=0.13.3", features = ["ecdh"] }
 tracing = "0.1"
 parking_lot = "0.12"
 zeroize = "1"

@@ -428,9 +428,9 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cce675e2dcdbab92a4af9446e038b1475a7f4f2d1c7fe691c5cf4ac7cdc92484"
+checksum = "9c06db86739a72c869c2463ad0cc65a73c09fe96d08c4f95816f63134a9e192f"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -674,6 +674,10 @@ dependencies = [
  "craton-hsm",
  "cryptoki",
  "hex",
+ "hkdf",
+ "p256",
+ "p384",
+ "p521",
  "parking_lot",
  "rand 0.8.6",
  "rsa",
