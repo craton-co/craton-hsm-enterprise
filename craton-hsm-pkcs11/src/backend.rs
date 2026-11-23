@@ -18,6 +18,7 @@ use cryptoki::mechanism::elliptic_curve::Ecdh1DeriveParams;
 use cryptoki::mechanism::rsa::{PkcsMgfType, PkcsOaepParams, PkcsOaepSource, PkcsPssParams};
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use zeroize::Zeroizing;
 
 use crate::cache::{fingerprint, KeyFingerprint};
@@ -1443,11 +1444,28 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
         self.ecdh_inner(
             private_key_bytes,
             peer_public_key_sec1,
-            okm_len,
             EC_PARAMS_P256,
             b"ec-p256-priv",
             32,
-            |a, b, c| craton_hsm::crypto::derive::ecdh_p256(a, b, c),
+            |z| {
+                let sk = p256::SecretKey::from_slice(private_key_bytes)
+                    .map_err(|_| HsmError::KeyHandleInvalid)?;
+                let our_public = sk.public_key().to_encoded_point(false);
+                ecdh_hkdf(
+                    EC_PARAMS_P256,
+                    our_public.as_bytes(),
+                    peer_public_key_sec1,
+                    z,
+                    okm_len.unwrap_or(32),
+                )
+            },
+            || {
+                craton_hsm::crypto::derive::ecdh_p256(
+                    private_key_bytes,
+                    peer_public_key_sec1,
+                    okm_len,
+                )
+            },
         )
     }
 
@@ -1460,11 +1478,28 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
         self.ecdh_inner(
             private_key_bytes,
             peer_public_key_sec1,
-            okm_len,
             EC_PARAMS_P384,
             b"ec-p384-priv",
             48,
-            |a, b, c| craton_hsm::crypto::derive::ecdh_p384(a, b, c),
+            |z| {
+                let sk = p384::SecretKey::from_slice(private_key_bytes)
+                    .map_err(|_| HsmError::KeyHandleInvalid)?;
+                let our_public = sk.public_key().to_encoded_point(false);
+                ecdh_hkdf(
+                    EC_PARAMS_P384,
+                    our_public.as_bytes(),
+                    peer_public_key_sec1,
+                    z,
+                    okm_len.unwrap_or(48),
+                )
+            },
+            || {
+                craton_hsm::crypto::derive::ecdh_p384(
+                    private_key_bytes,
+                    peer_public_key_sec1,
+                    okm_len,
+                )
+            },
         )
     }
 }
@@ -1639,7 +1674,9 @@ impl Pkcs11PassthroughBackend {
         }
     }
 
-    /// ECDH wrapper. The software fallback is gated on
+    /// ECDH wrapper: the token computes the raw shared secret `Z`
+    /// (CKD_NULL, field-size value) and `kdf` post-processes it. The software
+    /// fallback is gated on
     /// [`Pkcs11PassthroughConfig::allow_software_keygen_fallback`] -- if the
     /// operator did not opt in, a missing-mechanism error from the token
     /// propagates instead of silently switching to software.
@@ -1648,14 +1685,12 @@ impl Pkcs11PassthroughBackend {
         &self,
         private_key_bytes: &[u8],
         peer_public_key_sec1: &[u8],
-        okm_len: Option<usize>,
         ec_params: &'static [u8],
         priv_domain: &[u8],
-        default_len: usize,
-        software_fallback: impl Fn(&[u8], &[u8], Option<usize>) -> HsmResult<RawKeyMaterial>,
+        field_len: usize,
+        kdf: impl FnOnce(&[u8]) -> HsmResult<RawKeyMaterial>,
+        software_fallback: impl FnOnce() -> HsmResult<RawKeyMaterial>,
     ) -> HsmResult<RawKeyMaterial> {
-        let derived_len = okm_len.unwrap_or(default_len);
-
         let result: HsmResult<Vec<u8>> = self.pool.with_session(|sess| {
             let priv_h = Self::import_ec_priv(sess, private_key_bytes, ec_params, priv_domain)?;
 
@@ -1677,7 +1712,7 @@ impl Pkcs11PassthroughBackend {
                 Attribute::Class(ObjectClass::SECRET_KEY),
                 Attribute::KeyType(KeyType::GENERIC_SECRET),
                 Attribute::ValueLen(
-                    cryptoki::types::Ulong::try_from(derived_len)
+                    cryptoki::types::Ulong::try_from(field_len)
                         .map_err(|_| HsmError::DataLenRange)?,
                 ),
                 Attribute::Token(false),
@@ -1708,7 +1743,7 @@ impl Pkcs11PassthroughBackend {
         });
 
         match result {
-            Ok(v) => Ok(RawKeyMaterial::new(v)),
+            Ok(z) => kdf(&Zeroizing::new(z)),
             Err(HsmError::MechanismInvalid)
             | Err(HsmError::FunctionNotSupported)
             | Err(HsmError::AttributeSensitive)
@@ -1719,11 +1754,38 @@ impl Pkcs11PassthroughBackend {
                     "token does not support CKM_ECDH1_DERIVE for this curve -- \
                      falling back to software ECDH+HKDF (allow_software_keygen_fallback = true)"
                 );
-                software_fallback(private_key_bytes, peer_public_key_sec1, okm_len)
+                software_fallback()
             }
             Err(e) => Err(e),
         }
     }
+}
+
+/// Core's ECDH KDF (craton_hsm::crypto::derive::ecdh_p256 and friends):
+/// HKDF-SHA256 over `Z` with core's salt and an info string of curve OID,
+/// output length and both public keys. Core keeps it private, so it is
+/// mirrored here exactly as craton-hsm-openssl does.
+fn ecdh_hkdf(
+    curve_oid: &[u8],
+    our_public: &[u8],
+    peer_public: &[u8],
+    z: &[u8],
+    okm_len: usize,
+) -> HsmResult<RawKeyMaterial> {
+    // Core's MAX_OKM_LEN.
+    if okm_len == 0 || okm_len > 128 {
+        return Err(HsmError::KeySizeRange);
+    }
+    let mut info = Vec::with_capacity(curve_oid.len() + 4 + our_public.len() + peer_public.len());
+    info.extend_from_slice(curve_oid);
+    info.extend_from_slice(&(okm_len as u32).to_be_bytes());
+    info.extend_from_slice(our_public);
+    info.extend_from_slice(peer_public);
+    let mut okm = Zeroizing::new(vec![0u8; okm_len]);
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(b"CratonHSM-ECDH-HKDF-Salt-v1"), z)
+        .expand(&info, &mut okm)
+        .map_err(|_| HsmError::GeneralError)?;
+    Ok(RawKeyMaterial::new(okm.to_vec()))
 }
 
 #[cfg(test)]
