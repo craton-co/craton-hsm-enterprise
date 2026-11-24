@@ -592,7 +592,7 @@ dependencies = [
  "craton-hsm",
  "ed25519-dalek",
  "hex",
- "hmac 0.12.1",
+ "hkdf",
  "p256",
  "p384",
  "rand 0.8.6",
