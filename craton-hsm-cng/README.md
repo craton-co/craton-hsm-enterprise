@@ -6,9 +6,9 @@ Windows CNG / BCrypt crypto backend for Craton HSM.
 
 Implements the `CryptoBackend` trait from `craton-hsm-core` on top of the
 native Windows Cryptography API: Next Generation (CNG, the BCrypt\*
-family). When FIPS mode is requested, algorithm providers are opened
-with `BCRYPT_PROV_DISPATCH`, restricting operations to Windows-validated
-FIPS-approved algorithms.
+family). FIPS mode (`new_fips()`) is available only when
+`BCryptGetFipsAlgorithmMode` reports the Windows FIPS algorithm policy
+enabled; otherwise the constructor returns `HsmError::ConfigError`.
 
 ## Platform
 
@@ -120,8 +120,8 @@ public-key material during bring-up before the POST latch has been set.
 ## Security considerations
 
 - FIPS compliance is a Windows OS property, not a crate property —
-  `new_fips()` opens providers in FIPS-dispatch mode but does not change
-  the OS FIPS policy.
+  `new_fips()` refuses to construct unless the OS FIPS policy is on, and
+  never changes that policy. `new(true)` panics when the policy is off.
 - Private-key material is wrapped in `Zeroizing` buffers; handles are
   destroyed on drop.
 - NTSTATUS values returned by CNG are mapped to `HsmError` via a typed
@@ -145,10 +145,8 @@ use craton_hsm::crypto::backend::CryptoBackend;
 // Non-FIPS: any Windows CNG-supported algorithm.
 let backend = CngBackend::new(false);
 
-// FIPS mode: opens providers with BCRYPT_PROV_DISPATCH so only
-// FIPS-approved algorithms succeed. The constructor requires the OS
-// FIPS policy to be enabled (see "Requirements" below) because
-// `BCRYPT_PROV_DISPATCH` is rejected otherwise.
+// FIPS mode: fails with `HsmError::ConfigError` unless the OS FIPS
+// policy is enabled (see "Requirements" below).
 let backend = CngBackend::new_fips()?;
 
 // FIPS-mode entry points refuse with `HsmError::ConfigError` until
@@ -176,18 +174,16 @@ let ct = backend.aes_256_gcm_encrypt(key.as_ref(), b"plaintext")?;
     compliant algorithms for encryption, hashing, and signing"`, or
     equivalently `HKLM\System\CurrentControlSet\Control\Lsa\FIPSAlgorithmPolicy\Enabled = 1`.
 
-  `CngBackend::new_fips()` does **not** change this policy — it only
-  opens algorithm providers in FIPS-dispatch mode. Without the OS
-  policy set, the CNG module is not running under its validated FIPS
-  configuration and the deployment is not FIPS-compliant regardless of
-  what this crate does.
+  `CngBackend::new_fips()` does **not** change this policy — it checks
+  it with `BCryptGetFipsAlgorithmMode` and returns an error when it is
+  off, because without it the CNG module is not running under its
+  validated FIPS configuration.
 
 ## Limitations and caveats
 
 - **Full FIPS 140-3 compliance is a Windows property, not a crate
   property.** See the Requirements note above: if the OS FIPS policy
-  is not enabled, calling `new_fips()` restricts the algorithms you can
-  use but does not place you inside the certified boundary.
+  is not enabled, `new_fips()` returns an error.
 - **Ed25519 is not FIPS.** Ed25519 runs in `ed25519-dalek` (RustCrypto)
   rather than CNG, and is rejected when FIPS mode is selected.
 - **Prehashed signing** uses RustCrypto and, like in

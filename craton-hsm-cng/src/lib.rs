@@ -9,9 +9,9 @@
 //!
 //! ## FIPS Mode
 //!
-//! When constructed via [`CngBackend::new_fips()`], the backend opens algorithm
-//! providers with the `BCRYPT_PROV_DISPATCH` flag, which restricts operations to
-//! FIPS-approved algorithms only.
+//! [`CngBackend::new_fips()`] succeeds only when `BCryptGetFipsAlgorithmMode`
+//! reports the Windows FIPS algorithm policy on; FIPS mode then gates
+//! operations on the POST and refuses non-CNG algorithms (Ed25519).
 //!
 //! ## Memory Safety
 //!
@@ -395,14 +395,6 @@ mod cng_impl {
         pkcs7_unpad(data)
     }
 
-    /// Test-only re-export of  so the cross-platform test
-    /// suite can verify the perf-fixed reset-based implementation against an
-    /// independent KAT without running the ECDH path.
-    #[cfg(test)]
-    pub(super) fn __test_hkdf_expand(prk: &[u8], length: usize) -> HsmResult<Vec<u8>> {
-        hkdf_expand_sha256(prk, length)
-    }
-
     /// Test-only re-export of `derive_ecc_public_via_ncrypt` so the
     /// Windows-only test suite can confirm that the CNG-derived public
     /// point matches the one computed by the pure-Rust `p256` / `p384`
@@ -447,7 +439,7 @@ mod cng_impl {
         let mut handle: BCRYPT_ALG_HANDLE = ptr::null_mut();
         // SAFETY: BCryptOpenAlgorithmProvider writes to `handle` on success.
         // `alg_id` points to a valid null-terminated wide string constant.
-        // `flags` is either 0 or a valid combination of BCRYPT_PROV_DISPATCH, etc.
+        // `flags` is 0 or BCRYPT_ALG_HANDLE_HMAC_FLAG.
         let status =
             unsafe { BCryptOpenAlgorithmProvider(&mut handle, alg_id, ptr::null(), flags) };
         if status != STATUS_SUCCESS {
@@ -2894,6 +2886,52 @@ mod cng_impl {
         public_magic: u32,
         okm_len: Option<usize>,
     ) -> HsmResult<RawKeyMaterial> {
+        // Same derivation as core's `crypto::derive::ecdh_p*` so every backend
+        // agrees: HKDF-SHA256 with core's fixed salt and
+        // info = curve OID || u32-BE okm_len || our SEC1 pub || peer SEC1 pub.
+        // Breaking change to either side breaks interop; keep in sync with core.
+        const HKDF_SALT: &[u8] = b"CratonHSM-ECDH-HKDF-Salt-v1";
+        const MAX_OKM_LEN: usize = 128;
+        let okm_len = okm_len.unwrap_or(curve_size);
+        if okm_len == 0 || okm_len > MAX_OKM_LEN {
+            return Err(HsmError::KeySizeRange);
+        }
+        let oid: &[u8] = match curve_size {
+            32 => &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07],
+            48 => &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22],
+            _ => &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23],
+        };
+        let (z, our_pub) = ecdh_secret(
+            backend,
+            alg_id,
+            private_key_bytes,
+            peer_public_key_sec1,
+            curve_size,
+            private_magic,
+            public_magic,
+        )?;
+        let mut info = Vec::with_capacity(oid.len() + 4 + 2 * our_pub.len());
+        info.extend_from_slice(oid);
+        info.extend_from_slice(&(okm_len as u32).to_be_bytes());
+        info.extend_from_slice(&our_pub);
+        info.extend_from_slice(peer_public_key_sec1);
+        let mut okm = Zeroizing::new(vec![0u8; okm_len]);
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(HKDF_SALT), &z)
+            .expand(&info, &mut okm)
+            .map_err(|_| HsmError::GeneralError)?;
+        Ok(RawKeyMaterial::new(okm.to_vec()))
+    }
+
+    /// The agreed secret as big-endian Z, plus our uncompressed SEC1 public key.
+    fn ecdh_secret(
+        backend: &CngBackend,
+        alg_id: *const u16,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+        curve_size: usize,
+        private_magic: u32,
+        public_magic: u32,
+    ) -> HsmResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         let alg = backend.alg_for(alg_id, 0, None)?;
 
         // Import our private key. The public point is derived inside the
@@ -2982,10 +3020,9 @@ mod cng_impl {
         }
         let secret = SecretHandle(secret_raw);
 
-        // Derive key material via BCryptDeriveKey. The raw-secret KDF is
-        // registered as TRUNCATE on Windows 10 1607+. Fall back to
-        // BCRYPT_KDF_HASH (SHA-256) when the platform refuses TRUNCATE so
-        // we keep working on older builds.
+        // Extract Z via BCryptDeriveKey with the raw-secret KDF, registered as
+        // TRUNCATE on Windows 10 1607+. No hashed fallback: it would silently
+        // give a different key than every other backend.
         let kdf_raw: &[u16] = &[
             b'T' as u16,
             b'R' as u16,
@@ -3012,110 +3049,44 @@ mod cng_impl {
             )
         };
 
-        let raw_secret = if status == STATUS_SUCCESS && derived_len > 0 {
-            let mut buf = Zeroizing::new(vec![0u8; derived_len as usize]);
-            // SAFETY: Same as above with output buffer.
-            let status = unsafe {
-                BCryptDeriveKey(
-                    secret.as_raw(),
-                    kdf_raw.as_ptr(),
-                    ptr::null(),
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut derived_len,
-                    0,
-                )
-            };
-            if status != STATUS_SUCCESS {
-                return Err(ntstatus_to_hsm_error(status));
-            }
-            buf.truncate(derived_len as usize);
-            // Endian: BCRYPT_KDF_RAW_SECRET (TRUNCATE) returns the X
-            // coordinate of the agreed point in little-endian byte order
-            // (documented MSDN behaviour). Every other Craton backend
-            // (OpenSSL, AWS-LC, RustCrypto) emits the X coordinate
-            // big-endian per SEC 1 Section 2.3.5, so we reverse here to
-            // produce a single canonical big-endian shared secret across
-            // backends. The RFC 5903 Section 8.1 P-256 KAT in the test
-            // module exercises this conversion.
-            buf.reverse();
-            buf
-        } else {
-            // Fallback: use BCRYPT_KDF_HASH with SHA-256.
-            let kdf_hash = BCRYPT_KDF_HASH;
-            let mut buf = Zeroizing::new(vec![0u8; 32]);
-            let mut out_len = 0u32;
-            // SAFETY: secret.as_raw() is valid. Using hash-based KDF.
-            let status2 = unsafe {
-                BCryptDeriveKey(
-                    secret.as_raw(),
-                    kdf_hash,
-                    ptr::null(),
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut out_len,
-                    0,
-                )
-            };
-            if status2 != STATUS_SUCCESS {
-                return Err(ntstatus_to_hsm_error(status2));
-            }
-            buf.truncate(out_len as usize);
-            buf
+        if status != STATUS_SUCCESS {
+            return Err(ntstatus_to_hsm_error(status));
+        }
+        if derived_len == 0 {
+            return Err(HsmError::FunctionNotSupported);
+        }
+        let mut buf = Zeroizing::new(vec![0u8; derived_len as usize]);
+        // SAFETY: Same as above with output buffer.
+        let status = unsafe {
+            BCryptDeriveKey(
+                secret.as_raw(),
+                kdf_raw.as_ptr(),
+                ptr::null(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut derived_len,
+                0,
+            )
         };
+        if status != STATUS_SUCCESS {
+            return Err(ntstatus_to_hsm_error(status));
+        }
+        buf.truncate(derived_len as usize);
+        // Endian: BCRYPT_KDF_RAW_SECRET (TRUNCATE) returns the X
+        // coordinate of the agreed point in little-endian byte order
+        // (documented MSDN behaviour). Every other Craton backend
+        // (OpenSSL, AWS-LC, RustCrypto) emits the X coordinate
+        // big-endian per SEC 1 Section 2.3.5, so we reverse here to
+        // produce a single canonical big-endian shared secret across
+        // backends. The RFC 5903 Section 8.1 P-256 KAT in the test
+        // module exercises this conversion.
+        buf.reverse();
         // secret drops here (or earlier on ?), invoking
         // BCryptDestroySecret via SecretHandle Drop impl.
-
-        // If okm_len is specified and different from the raw secret, use HKDF.
-        let output = match okm_len {
-            Some(len) if len != raw_secret.len() => {
-                // Simple HKDF-expand using SHA-256.
-                hkdf_expand_sha256(&raw_secret, len)?
-            }
-            _ => raw_secret.to_vec(),
-        };
-
-        Ok(RawKeyMaterial::new(output))
-    }
-
-    /// HKDF-Expand (RFC 5869) using HMAC-SHA-256.
-    ///
-    /// Audit perf fix: previously each iteration rebuilt the HMAC algorithm
-    /// provider from scratch via bcrypt_hmac (which opens a fresh CNG
-    /// algorithm handle, derives a key object, and tears them down again).
-    /// We now build a single HmacSha256 instance, reset between blocks,
-    /// and reuse a single scratch buffer for the per-block input.
-    fn hkdf_expand_sha256(prk: &[u8], length: usize) -> HsmResult<Vec<u8>> {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-        type HmacSha256 = Hmac<Sha256>;
-
-        const HASH_LEN: usize = 32;
-        let n = (length + HASH_LEN - 1) / HASH_LEN;
-        if n > 255 {
-            return Err(HsmError::DataLenRange);
-        }
-
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(prk).map_err(|_| HsmError::DataInvalid)?;
-        let mut okm = Vec::with_capacity(length);
-        // Single preallocated scratch buffer of max possible size
-        // (HASH_LEN previous-block bytes + 1 counter byte).
-        let mut t_prev: [u8; HASH_LEN] = [0u8; HASH_LEN];
-        let mut t_prev_len: usize = 0;
-
-        for i in 1..=n {
-            mac.reset();
-            mac.update(&t_prev[..t_prev_len]);
-            mac.update(&[i as u8]);
-            let block = mac.finalize_reset().into_bytes();
-            t_prev.copy_from_slice(&block);
-            t_prev_len = HASH_LEN;
-            okm.extend_from_slice(&block);
-        }
-
-        okm.truncate(length);
-        Ok(okm)
+        let mut our_pub = Vec::with_capacity(1 + 2 * curve_size);
+        our_pub.push(0x04);
+        our_pub.extend_from_slice(&priv_blob[8..8 + 2 * curve_size]);
+        Ok((buf, our_pub))
     }
 
     /// HMAC using CNG.
@@ -3438,7 +3409,7 @@ mod cng_impl {
     /// identifier (e.g. `BCRYPT_AES_ALGORITHM`); these are stable static
     /// pointers from `windows-sys`, so their address uniquely identifies the
     /// algorithm. The second element is the `BCryptOpenAlgorithmProvider`
-    /// flags (encoding the FIPS-dispatch bit and the HMAC bit). The third
+    /// flags (the HMAC bit). The third
     /// element is the address of the chaining-mode wide string when set
     /// (or `0` for "no chaining mode property applied"), so AES handles
     /// pre-configured for GCM/CBC/ECB/CFB each occupy a distinct cache slot
@@ -3449,14 +3420,11 @@ mod cng_impl {
 
     /// Windows CNG crypto backend using native BCrypt APIs.
     ///
-    /// When `fips_mode` is true, the backend was constructed via `new_fips()` and
-    /// all algorithm providers are opened with `BCRYPT_PROV_DISPATCH`, which
-    /// constrains CNG to the FIPS-validated dispatch table.
+    /// When `fips_mode` is true, the backend was constructed via `new_fips()`,
+    /// which only succeeds when the Windows FIPS algorithm policy is on.
     pub struct CngBackend {
-        /// Whether FIPS-restricted algorithm providers are used. When set,
-        /// every `BCryptOpenAlgorithmProvider` call is augmented with the
-        /// `BCRYPT_PROV_DISPATCH` flag (see [`Self::fips_dispatch_flags`])
-        /// and Ed25519 entry points refuse with `FunctionNotSupported`
+        /// FIPS mode: set only when the OS FIPS policy was on at construction.
+        /// Enables the POST gate, and Ed25519 entry points refuse with `FunctionNotSupported`
         /// (RustCrypto's Ed25519 lies outside the validated boundary).
         fips_mode: bool,
         /// FIPS 140-3 power-on self-test (POST) gate. Latched to `true` after
@@ -3486,8 +3454,13 @@ mod cng_impl {
     }
 
     impl CngBackend {
-        /// Create a new CNG backend instance (non-FIPS).
+        /// Create a new CNG backend. `new(true)` is [`Self::new_fips`] and
+        /// panics when the Windows FIPS policy is off; prefer `new_fips()`.
         pub fn new(fips_mode: bool) -> Self {
+            if fips_mode {
+                return Self::new_fips()
+                    .expect("CngBackend::new(true): Windows FIPS policy is off; use new_fips()");
+            }
             tracing::info!(
                 target: "craton_hsm_cng",
                 fips = fips_mode,
@@ -3502,15 +3475,21 @@ mod cng_impl {
 
         /// Create a CNG backend in FIPS mode.
         ///
-        /// Verifies that CNG FIPS mode is available by opening a test algorithm
-        /// provider with `BCRYPT_PROV_DISPATCH`. All subsequent algorithm
-        /// providers opened through `Self::alg_for` are opened with the same
-        /// flag, restricting CNG to the FIPS-validated dispatch table.
+        /// Fails with `HsmError::ConfigError` unless `BCryptGetFipsAlgorithmMode`
+        /// reports the Windows FIPS algorithm policy enabled; CNG runs in its
+        /// validated configuration only under that policy.
         pub fn new_fips() -> HsmResult<Self> {
-            // Verify CNG FIPS is operational by opening a test provider with
-            // BCRYPT_PROV_DISPATCH. If the OS FIPS policy is disabled and CNG
-            // refuses the flag, the constructor fails closed.
-            let _test = open_alg(BCRYPT_AES_ALGORITHM, BCRYPT_PROV_DISPATCH)?;
+            let mut enabled: u8 = 0;
+            // SAFETY: `enabled` is a valid out-pointer for one BOOLEAN.
+            let status = unsafe { BCryptGetFipsAlgorithmMode(&mut enabled) };
+            if status != STATUS_SUCCESS {
+                return Err(ntstatus_to_hsm_error(status));
+            }
+            if enabled == 0 {
+                return Err(HsmError::ConfigError(
+                    "Windows FIPS algorithm policy is not enabled".into(),
+                ));
+            }
             tracing::info!(
                 target: "craton_hsm_cng",
                 "CngBackend created in FIPS mode — Windows CNG FIPS algorithms active"
@@ -3539,23 +3518,8 @@ mod cng_impl {
                 .load(std::sync::atomic::Ordering::Acquire)
         }
 
-        /// Returns the FIPS-dispatch flag bits to OR into every
-        /// `BCryptOpenAlgorithmProvider` call. `BCRYPT_PROV_DISPATCH` when
-        /// FIPS mode is on, zero otherwise. The audit prior to this fix
-        /// found that the constructor's FIPS-mode promise was never
-        /// honoured at the call sites — every `open_alg(_, 0)` ignored
-        /// `fips_mode`. This helper is the single source of truth.
-        fn fips_dispatch_flags(&self) -> u32 {
-            if self.fips_mode {
-                BCRYPT_PROV_DISPATCH
-            } else {
-                0
-            }
-        }
-
         /// Open (or fetch from cache) an algorithm provider handle for
-        /// `alg_id`, opened with `BCRYPT_PROV_DISPATCH | extra_flags` when
-        /// FIPS mode is on, otherwise `extra_flags`. The handle is reused
+        /// `alg_id`, opened with `flags`. The handle is reused
         /// across calls — MSDN guarantees algorithm handles are
         /// thread-safe (cf. the `Send + Sync` impl on `AlgHandle`). The
         /// `chain_mode` argument, when `Some`, is applied via
@@ -3565,10 +3529,9 @@ mod cng_impl {
         fn alg_for(
             &self,
             alg_id: *const u16,
-            extra_flags: u32,
+            flags: u32,
             chain_mode: Option<*const u16>,
         ) -> HsmResult<Arc<AlgHandle>> {
-            let flags = self.fips_dispatch_flags() | extra_flags;
             let key: AlgCacheKey = (
                 alg_id as usize,
                 flags,
@@ -4297,8 +4260,26 @@ mod tests {
 
     #[test]
     fn cng_backend_fips_mode() {
+        let mut enabled = 0u8;
+        // SAFETY: `enabled` is a valid out-pointer for one BOOLEAN.
+        let status = unsafe {
+            windows_sys::Win32::Security::Cryptography::BCryptGetFipsAlgorithmMode(&mut enabled)
+        };
+        assert_eq!(status, 0, "BCryptGetFipsAlgorithmMode failed");
+        let os_fips = enabled != 0;
         let result = CngBackend::new_fips();
-        assert!(result.is_ok(), "FIPS mode should initialize on Windows");
+        assert_eq!(
+            result.is_ok(),
+            os_fips,
+            "new_fips() Ok iff OS FIPS policy on"
+        );
+        // new(true) must not hand out a FIPS-mode backend the OS does not back.
+        let forced = std::panic::catch_unwind(|| CngBackend::new(true));
+        assert_eq!(
+            forced.is_ok(),
+            os_fips,
+            "new(true) succeeds iff OS FIPS policy on"
+        );
     }
 
     // ====================================================================
@@ -4679,8 +4660,14 @@ mod tests {
         let (priv_a, pub_a) = backend.generate_ec_p256_key_pair().unwrap();
         let (priv_b, pub_b) = backend.generate_ec_p256_key_pair().unwrap();
 
-        let secret_a = backend.ecdh_p256(priv_a.as_bytes(), &pub_b, None).unwrap();
-        let secret_b = backend.ecdh_p256(priv_b.as_bytes(), &pub_a, None).unwrap();
+        // Raw Z: core 0.11.5's HKDF info orders (ours, peer), so `ecdh_p256`
+        // is not symmetric between the two parties; Z is.
+        let secret_a = backend
+            .ecdh_p256_shared_secret(priv_a.as_bytes(), &pub_b)
+            .unwrap();
+        let secret_b = backend
+            .ecdh_p256_shared_secret(priv_b.as_bytes(), &pub_a)
+            .unwrap();
 
         assert_eq!(
             secret_a.as_bytes(),
@@ -4688,6 +4675,52 @@ mod tests {
             "ECDH shared secrets should match"
         );
         assert!(!secret_a.as_bytes().is_empty());
+    }
+
+    /// CNG ECDH must derive the same key as core's `derive::ecdh_*` (and so
+    /// the RustCrypto backend) for the same inputs and `okm_len`.
+    #[test]
+    fn ecdh_matches_core_for_all_curves() {
+        use craton_hsm::crypto::derive;
+        let b = CngBackend::new(false);
+        for curve in [256, 384, 521] {
+            let (a, p) = match curve {
+                256 => (b.generate_ec_p256_key_pair(), b.generate_ec_p256_key_pair()),
+                384 => (b.generate_ec_p384_key_pair(), b.generate_ec_p384_key_pair()),
+                _ => (b.generate_ec_p521_key_pair(), b.generate_ec_p521_key_pair()),
+            };
+            let (sk, peer) = (a.unwrap().0, p.unwrap().1);
+            let both = |len| match curve {
+                256 => (
+                    b.ecdh_p256(sk.as_bytes(), &peer, len),
+                    derive::ecdh_p256(sk.as_bytes(), &peer, len),
+                ),
+                384 => (
+                    b.ecdh_p384(sk.as_bytes(), &peer, len),
+                    derive::ecdh_p384(sk.as_bytes(), &peer, len),
+                ),
+                _ => (
+                    b.ecdh_p521(sk.as_bytes(), &peer, len),
+                    derive::ecdh_p521(sk.as_bytes(), &peer, len),
+                ),
+            };
+            for len in [None, Some(16), Some(32), Some(48), Some(66), Some(128)] {
+                let (cng, core) = both(len);
+                assert_eq!(
+                    cng.unwrap().as_bytes(),
+                    core.unwrap().as_bytes(),
+                    "P-{curve} okm_len={len:?}"
+                );
+            }
+            for bad in [Some(0), Some(129)] {
+                let (cng, core) = both(bad);
+                assert!(core.is_err());
+                assert!(
+                    matches!(cng, Err(HsmError::KeySizeRange)),
+                    "P-{curve} {bad:?}"
+                );
+            }
+        }
     }
 
     // ====================================================================
