@@ -464,6 +464,11 @@ mod inner {
         ///    optional tenant attribute.
         /// 3. Map groups to an HSM role.
         fn ldap_authenticate(&self, username: &str, password: &str) -> HsmResult<AuthResult> {
+            // An empty password is an RFC 4513 unauthenticated bind, which
+            // many servers report as success. Refuse it before any I/O.
+            if password.is_empty() {
+                return Err(HsmError::PinIncorrect);
+            }
             // Use RFC 4514 DN escaping for the bind DN (not filter escaping).
             // Wrap the constructed bind DN in `Zeroizing` so the attacker-
             // controlled username suffix doesn't sit on the stack after the
@@ -606,7 +611,9 @@ mod inner {
 
             Ok(AuthResult {
                 role,
-                user_id: format!("ldap:{}", username),
+                // The entry DN, not the typed name: LDAP matches uid
+                // case-insensitively, so "alice" and "ALICE" are one person.
+                user_id: format!("ldap:{}", entry.dn),
                 tenant_id,
                 mfa_required: self.config.require_mfa,
             })
@@ -617,7 +624,9 @@ mod inner {
         fn authenticate(&self, credentials: &AuthCredentials) -> HsmResult<AuthResult> {
             match credentials {
                 AuthCredentials::LdapBind { username, password } => {
-                    let hashed_key = Self::hashed_username(username);
+                    // Same normalisation LDAP applies to uid, so case or
+                    // spacing variants share one failure counter.
+                    let hashed_key = Self::hashed_username(&username.trim().to_lowercase());
                     self.rate_limiter.check_rate_limit(&hashed_key)?;
 
                     match self.ldap_authenticate(username.as_str(), password.as_str()) {
@@ -1341,6 +1350,60 @@ mod tests {
         assert!(result.is_err());
         // Connection failure maps to GeneralError.
         assert!(matches!(result.unwrap_err(), HsmError::GeneralError));
+    }
+
+    /// Audit 10: an empty password is an RFC 4513 unauthenticated bind that
+    /// many servers accept. It must be refused before any network I/O, so
+    /// against an unreachable server the result is PinIncorrect, not the
+    /// GeneralError a connection attempt would give.
+    #[cfg(feature = "ldap-auth")]
+    #[test]
+    fn test_empty_password_rejected_before_connecting() {
+        use crate::auth::provider::{AuthCredentials, AuthProvider};
+        use zeroize::Zeroizing;
+
+        let mut config = test_config();
+        config.url = "ldap://127.0.0.1:1".to_string();
+        config.timeout_secs = 1;
+        let provider = LdapAuthProvider::try_new(config).unwrap();
+        let creds = AuthCredentials::LdapBind {
+            username: Zeroizing::new("alice".to_string()),
+            password: Zeroizing::new(String::new()),
+        };
+        assert!(matches!(
+            provider.authenticate(&creds),
+            Err(HsmError::PinIncorrect)
+        ));
+    }
+
+    /// Audit 12a: LDAP matches uid case-insensitively and ignores
+    /// surrounding spaces, so failures for "alice" must lock out " ALICE ".
+    #[cfg(feature = "ldap-auth")]
+    #[test]
+    fn test_rate_limit_key_ignores_case_and_spaces() {
+        use crate::auth::provider::{AuthCredentials, AuthProvider};
+        use crate::auth::rate_limit::RateLimitConfig;
+        use zeroize::Zeroizing;
+
+        let mut config = test_config();
+        config.url = "ldap://127.0.0.1:1".to_string();
+        config.timeout_secs = 1;
+        config.rate_limit = Some(RateLimitConfig {
+            max_attempts: 2,
+            ..Default::default()
+        });
+        let provider = LdapAuthProvider::try_new(config).unwrap();
+        let creds = |u: &str| AuthCredentials::LdapBind {
+            username: Zeroizing::new(u.to_string()),
+            password: Zeroizing::new(String::new()),
+        };
+        for _ in 0..2 {
+            let _ = provider.authenticate(&creds("alice"));
+        }
+        assert!(matches!(
+            provider.authenticate(&creds(" ALICE ")),
+            Err(HsmError::PinLocked)
+        ));
     }
 
     // -----------------------------------------------------------------------

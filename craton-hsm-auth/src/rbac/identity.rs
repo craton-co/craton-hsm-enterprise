@@ -97,8 +97,7 @@ impl SessionIdentity {
     ///
     /// Prefer this over [`SessionIdentity::pkcs11_user`] / [`SessionIdentity::new_with_random_token`]
     /// whenever the embedder already owns an opaque session token: it lets
-    /// the same map key flow through `auth`'s no-self-approval check, the
-    /// audit log, and the pkcs11 backend's `PoolGcmCounters` /
+    /// the same map key flow through the audit log and the pkcs11 backend's `PoolGcmCounters` /
     /// `PoolCtrCounters` without the auth crate having to depend on the
     /// pkcs11 crate.
     pub fn from_session_token(handle: u64, token: SessionTokenBytes) -> Self {
@@ -125,11 +124,9 @@ impl SessionIdentity {
 
     /// Create an identity for a standard PKCS#11 CKU_USER login.
     ///
-    /// `session_handle` is mixed into a synthetic `user_id` so dual-control
-    /// approval can distinguish two concurrent CKU_USER sessions.  Without
-    /// a unique user_id, the no-self-approval check would treat every PKCS#11
-    /// session as the same anonymous principal — and silently disable
-    /// dual-control entirely.
+    /// `session_handle` is mixed into a synthetic per-session `user_id` for
+    /// the audit trail. It does not identify a person, so the approval
+    /// queue refuses PIN identities as requester or approver.
     pub fn pkcs11_user(session_handle: u64) -> Self {
         // Audit fix 1.2: random per-session suffix so the user_id
         // does not leak the predictable session-handle counter.
