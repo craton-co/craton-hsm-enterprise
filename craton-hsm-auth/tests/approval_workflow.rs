@@ -17,7 +17,7 @@ fn ident(user_id: &str, role: HsmRole) -> SessionIdentity {
         role,
         user_id: Some(user_id.to_string()),
         tenant_id: None,
-        auth_method: AuthMethod::Pin,
+        auth_method: AuthMethod::Ldap,
     }
 }
 

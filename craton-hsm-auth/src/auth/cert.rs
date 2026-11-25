@@ -181,8 +181,9 @@ mod inner {
         pub subject_role_mapping: Vec<CertRoleMapping>,
         /// SAN (Subject Alternative Name) attribute for tenant ID extraction.
         pub tenant_san_oid: Option<String>,
-        /// DER-encoded trusted root CA certificates. If non-empty, the leaf
-        /// certificate must chain to one of these roots.
+        /// DER-encoded trusted root CA certificates. The leaf certificate
+        /// must chain to one of these roots; when empty, every
+        /// authentication is rejected.
         #[serde(default)]
         pub trusted_roots: Vec<Vec<u8>>,
         /// Whether to require MFA for certificate-authenticated sessions.
@@ -977,10 +978,15 @@ mod inner {
                         return Err(HsmError::PinIncorrect);
                     }
 
-                    // Validate certificate chain if trusted roots are configured.
-                    if !self.config.trusted_roots.is_empty() {
-                        self.validate_chain(cert_chain)?;
+                    // Fail closed: with no trusted roots any self-signed
+                    // cert could claim any subject (and so any role).
+                    if self.config.trusted_roots.is_empty() {
+                        tracing::error!(
+                            "Certificate auth has no trusted_roots configured — rejecting"
+                        );
+                        return Err(HsmError::PinIncorrect);
                     }
+                    self.validate_chain(cert_chain)?;
 
                     // RFC 5280 §4.2.1.12 — Extended Key Usage. If the leaf
                     // certificate carries an EKU extension, it MUST include
@@ -1453,9 +1459,13 @@ mod inner {
         #[test]
         fn test_authenticate_valid_cert_user_role() {
             let config = make_config(vec![("O=TestOrg", "user")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Alice", None, None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1472,9 +1482,13 @@ mod inner {
         #[test]
         fn test_authenticate_operator_role_by_ou() {
             let config = make_config(vec![("OU=Operations", "operator")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Bob", Some("Operations"), None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1489,9 +1503,13 @@ mod inner {
         #[test]
         fn test_authenticate_so_role() {
             let config = make_config(vec![("CN=Admin", "so")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Admin", None, None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1505,9 +1523,13 @@ mod inner {
         #[test]
         fn test_authenticate_auditor_role() {
             let config = make_config(vec![("OU=Compliance", "auditor")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Carol", Some("Compliance"), None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1521,9 +1543,13 @@ mod inner {
         #[test]
         fn test_authenticate_key_manager_role() {
             let config = make_config(vec![("OU=KeyOps", "key_manager")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Dave", Some("KeyOps"), None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1537,15 +1563,34 @@ mod inner {
         #[test]
         fn test_no_matching_role_returns_pin_incorrect() {
             let config = make_config(vec![("OU=NonExistent", "user")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Eve", None, None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
 
             let err = provider.authenticate(&creds).unwrap_err();
             assert!(matches!(err, HsmError::PinIncorrect));
+        }
+
+        /// Audit 11: with no trusted roots (the serde default) any
+        /// self-signed CN=Admin cert used to authenticate as SO.
+        #[test]
+        fn test_empty_trusted_roots_rejects_self_signed() {
+            let config = make_config(vec![("CN=Admin", "so")], None);
+            let provider = CertAuthProvider::new(config);
+            let creds = AuthCredentials::Certificate {
+                cert_chain: vec![build_test_cert("Admin", None, None)],
+            };
+            assert!(matches!(
+                provider.authenticate(&creds),
+                Err(HsmError::PinIncorrect)
+            ));
         }
 
         #[test]
@@ -1631,9 +1676,13 @@ mod inner {
                 vec![("O=TestOrg", "auditor"), ("CN=Alice", "operator")],
                 None,
             );
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Alice", None, None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1652,9 +1701,13 @@ mod inner {
                 vec![("O=TestOrg", "invalid_role"), ("O=TestOrg", "operator")],
                 None,
             );
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Frank", None, None);
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1724,9 +1777,13 @@ mod inner {
         #[test]
         fn test_tenant_extraction_from_email_san() {
             let config = make_config(vec![("O=TestOrg", "user")], Some("email"));
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Alice", None, Some("alice@acme.com"));
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -1821,9 +1878,13 @@ mod inner {
         #[test]
         fn test_no_tenant_without_config() {
             let config = make_config(vec![("O=TestOrg", "user")], None);
-            let provider = CertAuthProvider::new(config);
-
             let cert_der = build_test_cert("Alice", None, Some("alice@acme.com"));
+            // Self-signed test cert: trust it directly.
+            let provider = CertAuthProvider::new(CertConfig {
+                trusted_roots: vec![cert_der.clone()],
+                ..config
+            });
+
             let creds = AuthCredentials::Certificate {
                 cert_chain: vec![cert_der],
             };
@@ -2048,8 +2109,9 @@ mod stub {
         pub subject_role_mapping: Vec<CertRoleMapping>,
         /// SAN (Subject Alternative Name) attribute for tenant ID extraction.
         pub tenant_san_oid: Option<String>,
-        /// DER-encoded trusted root CA certificates. If non-empty, the leaf
-        /// certificate must chain to one of these roots.
+        /// DER-encoded trusted root CA certificates. The leaf certificate
+        /// must chain to one of these roots; when empty, every
+        /// authentication is rejected.
         #[serde(default)]
         pub trusted_roots: Vec<Vec<u8>>,
         /// Whether to require MFA for certificate-authenticated sessions.

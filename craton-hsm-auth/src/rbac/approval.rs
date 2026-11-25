@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dashmap::DashMap;
 use rand::RngCore;
 
-use super::identity::SessionIdentity;
+use super::identity::{AuthMethod, SessionIdentity};
 use super::role::{HsmOperation, HsmRole};
 use craton_hsm::error::HsmResult;
 
@@ -91,6 +91,15 @@ pub struct ApprovalQueue {
     timeout_secs: u64,
     /// Roles authorized to cast approval votes.
     allowed_approver_roles: HashSet<HsmRole>,
+}
+
+/// Directory identities (LDAP uid, cert CN) match case-insensitively, so
+/// "alice" and "ALICE" must count as the same person.
+fn same_person(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => false,
+    }
 }
 
 impl ApprovalQueue {
@@ -170,6 +179,15 @@ impl ApprovalQueue {
         {
             tracing::warn!(
                 "request_approval rejected: requester has no usable user_id (operation {:?})",
+                operation
+            );
+            return Err(crate::error::operation_denied());
+        }
+        // A PIN session's user_id is per session, not per person: one PIN
+        // holder with several sessions would look like several people.
+        if requester.auth_method == AuthMethod::Pin {
+            tracing::warn!(
+                "request_approval rejected: PIN-only identity cannot take part in dual control (operation {:?})",
                 operation
             );
             return Err(crate::error::operation_denied());
@@ -255,7 +273,14 @@ impl ApprovalQueue {
             );
             return Err(crate::error::operation_denied());
         }
-        if request.requester_user_id == approver.user_id {
+        if approver.auth_method == AuthMethod::Pin {
+            tracing::warn!(
+                "Dual-control: approval denied — PIN-only identity is not a person (request {})",
+                request_id
+            );
+            return Err(crate::error::operation_denied());
+        }
+        if same_person(&request.requester_user_id, &approver.user_id) {
             tracing::warn!(
                 "Dual-control: self-approval blocked for request {}",
                 request_id
@@ -278,11 +303,10 @@ impl ApprovalQueue {
         }
 
         // Prevent duplicate approval from same user
-        if approver.user_id.is_some()
-            && request
-                .approvals
-                .iter()
-                .any(|v| v.approver_user_id == approver.user_id)
+        if request
+            .approvals
+            .iter()
+            .any(|v| same_person(&v.approver_user_id, &approver.user_id))
         {
             return Err(crate::error::operation_denied());
         }
@@ -378,14 +402,13 @@ impl ApprovalQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rbac::identity::AuthMethod;
 
     fn test_identity(user_id: &str) -> SessionIdentity {
         SessionIdentity {
             role: super::super::role::HsmRole::User,
             user_id: Some(user_id.to_string()),
             tenant_id: None,
-            auth_method: AuthMethod::Pin,
+            auth_method: AuthMethod::Ldap,
         }
     }
 
@@ -479,7 +502,7 @@ mod tests {
             role: super::super::role::HsmRole::User,
             user_id: None,
             tenant_id: None,
-            auth_method: AuthMethod::Pin,
+            auth_method: AuthMethod::Ldap,
         };
 
         let id = queue
@@ -498,7 +521,7 @@ mod tests {
             role: super::super::role::HsmRole::User,
             user_id: None,
             tenant_id: None,
-            auth_method: AuthMethod::Pin,
+            auth_method: AuthMethod::Ldap,
         };
 
         // request_approval now rejects anonymous requesters at the gate.
@@ -571,7 +594,7 @@ mod tests {
             role: super::super::role::HsmRole::User,
             user_id: Some(String::new()), // empty == anonymous
             tenant_id: None,
-            auth_method: AuthMethod::Pin,
+            auth_method: AuthMethod::Ldap,
         };
         assert!(
             queue
@@ -592,7 +615,7 @@ mod tests {
             role: super::super::role::HsmRole::User,
             user_id: Some(String::new()),
             tenant_id: None,
-            auth_method: AuthMethod::Pin,
+            auth_method: AuthMethod::Ldap,
         };
         let id = queue
             .request_approval(HsmOperation::DestroyObject, None, &requester)
@@ -620,7 +643,7 @@ mod tests {
             role: super::super::role::HsmRole::KeyManager,
             user_id: Some("eve".to_string()),
             tenant_id: Some("tenant-b".to_string()),
-            auth_method: AuthMethod::Pin,
+            auth_method: AuthMethod::Ldap,
         };
 
         let id = queue
@@ -659,5 +682,53 @@ mod tests {
 
         // The request should still be in the queue (not removed by failed consume)
         assert_eq!(queue.list_pending().len(), 1);
+    }
+
+    /// Audit 12b: every PKCS#11 session gets its own synthetic user_id, so
+    /// one PIN holder with three sessions would look like three people.
+    #[test]
+    fn test_pin_sessions_cannot_request_or_approve() {
+        let mut ops = HashSet::new();
+        ops.insert(HsmOperation::DestroyObject);
+        let queue = ApprovalQueue::new(ops, 2, 300);
+
+        assert!(queue
+            .request_approval(
+                HsmOperation::DestroyObject,
+                None,
+                &SessionIdentity::pkcs11_user(1)
+            )
+            .is_err());
+
+        let id = queue
+            .request_approval(HsmOperation::DestroyObject, None, &test_identity("alice"))
+            .unwrap();
+        assert!(queue
+            .approve(&id, &SessionIdentity::pkcs11_user(2))
+            .is_err());
+        assert!(queue.approve(&id, &SessionIdentity::pkcs11_so(3)).is_err());
+    }
+
+    /// Audit 12a: LDAP matches uid case-insensitively, so "alice" and
+    /// "ALICE" are the same directory entry and must not count as two people.
+    #[test]
+    fn test_case_variant_self_approval_refused() {
+        let mut ops = HashSet::new();
+        ops.insert(HsmOperation::DestroyObject);
+        let queue = ApprovalQueue::new(ops, 2, 300);
+
+        let id = queue
+            .request_approval(
+                HsmOperation::DestroyObject,
+                None,
+                &test_identity("ldap:uid=alice,ou=users,dc=example,dc=com"),
+            )
+            .unwrap();
+        assert!(queue
+            .approve(
+                &id,
+                &test_identity("ldap:UID=ALICE,ou=users,dc=example,dc=com")
+            )
+            .is_err());
     }
 }
