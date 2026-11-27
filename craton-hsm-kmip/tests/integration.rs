@@ -652,11 +652,11 @@ impl KmipAcl for OwnerOnlyAcl {
 
 /// Fix 1 coverage: a non-owner caller attempting to Register a UniqueIdentifier
 /// that already belongs to another tenant must be rejected with
-/// `ObjectNotFound` — not `PermissionDenied` — so Register cannot be abused
+/// `ItemNotFound` — not `PermissionDenied` — so Register cannot be abused
 /// as a cross-tenant existence oracle.
 #[test]
 fn register_without_acl_permission_returns_object_not_found() {
-    // Auth disabled so caller_identity flows from the token field verbatim,
+    // Identity comes from the pre-authenticated (mTLS) entry point,
     // and the pluggable ACL is AllowAll — the test isolates the per-object
     // owner ACL that `process_register` now enforces against pre-existing IDs.
     let server = KmipServer::with_defaults();
@@ -664,24 +664,24 @@ fn register_without_acl_permission_returns_object_not_found() {
     // Alice registers an object with a fixed ID. The handler auto-attaches
     // alice as owner because the request doesn't carry one.
     let alice_reg = build_register_request("shared-id", vec![]);
-    let alice_resp = server.process_message_with_auth(&alice_reg, Some("alice"));
+    let alice_resp = server.process_message_with_identity(&alice_reg, "alice");
     assert_eq!(
         extract_result_status(&alice_resp),
         KmipResultStatus::Success
     );
 
     // Mallory tries to register the same ID. The owner ACL masks the
-    // existence check and returns ObjectNotFound rather than a
+    // existence check and returns ItemNotFound rather than a
     // distinguishable PermissionDenied.
     let mallory_reg = build_register_request("shared-id", vec![]);
-    let mallory_resp = server.process_message_with_auth(&mallory_reg, Some("mallory"));
+    let mallory_resp = server.process_message_with_identity(&mallory_reg, "mallory");
     assert_eq!(
         extract_result_status(&mallory_resp),
         KmipResultStatus::OperationFailed
     );
     assert_eq!(
         extract_result_reason(&mallory_resp),
-        Some(KmipResultReason::ObjectNotFound),
+        Some(KmipResultReason::ItemNotFound),
         "mallory must not learn that 'shared-id' exists in another tenant"
     );
 }
@@ -704,7 +704,7 @@ fn register_denied_by_pluggable_acl_returns_permission_denied() {
 
     // Mallory is blocked by the pluggable ACL before the handler runs.
     let reg = build_register_request("k1", vec![]);
-    let resp = server.process_message_with_auth(&reg, Some("mallory"));
+    let resp = server.process_message_with_identity(&reg, "mallory");
     assert_eq!(
         extract_result_status(&resp),
         KmipResultStatus::OperationFailed
@@ -717,7 +717,7 @@ fn register_denied_by_pluggable_acl_returns_permission_denied() {
     // Alice — the owner the ACL accepts — registers a *different* ID
     // successfully, proving the gate is per-caller and not a blanket deny.
     let reg_alice = build_register_request("k2", vec![]);
-    let ok = server.process_message_with_auth(&reg_alice, Some("alice"));
+    let ok = server.process_message_with_identity(&reg_alice, "alice");
     assert_eq!(extract_result_status(&ok), KmipResultStatus::Success);
 }
 

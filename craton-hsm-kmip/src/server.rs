@@ -776,7 +776,9 @@ impl KmipServer {
                                 "authentication failed: invalid token",
                             );
                         }
-                        authenticated_identity = Some(provided.to_string());
+                        // A shared secret names no one: never store or log
+                        // it as the caller identity.
+                        authenticated_identity = Some("static-token".to_string());
                     }
                     (Some(_), None) => {
                         self.rate_limiter.record_failure(&client_hash);
@@ -807,10 +809,9 @@ impl KmipServer {
                 );
             }
         } else {
-            // Auth disabled — pass through identity as-is for informational
-            // purposes. A pre-auth (mTLS) identity, if any, was already
-            // captured in the `if let Some(id) = preauth_identity` arm above.
-            authenticated_identity = client_token.map(|s| s.to_string());
+            // Auth disabled: an unverified token must not pick the caller's
+            // identity (and so the owner of what it creates).
+            authenticated_identity = None;
         }
 
         // Check message size.
@@ -1006,14 +1007,13 @@ impl KmipServer {
 ///
 /// * [`KmipOperation::Check`] is deliberately excluded. Check is a
 ///   read-only usability probe whose downstream handler already returns
-///   `ObjectNotFound` for any caller without read permission through
-///   [`crate::operations::check_owner_acl`]; double-gating it would turn
+///   `ItemNotFound` for any caller without read permission through
+///   `crate::operations::check_owner_acl_for_request`; double-gating it would turn
 ///   a probe into an existence oracle whenever the pluggable ACL denied
 ///   globally instead of per-object.
-/// * [`KmipOperation::Create`] is excluded because it generates a server-
-///   side ID and auto-attaches the caller as `owner`, so there is no
-///   pre-existing object to authorize against.
-/// * Every other op (including [`KmipOperation::Register`],
+/// * Every other op (including [`KmipOperation::Create`],
+///   [`KmipOperation::CreateKeyPair`], [`KmipOperation::RngRetrieve`],
+///   [`KmipOperation::Register`],
 ///   [`KmipOperation::Query`], and [`KmipOperation::Locate`]) IS gated;
 ///   Register authorization is additionally enforced for ID collisions
 ///   inside its handler via the owner ACL to mask existence of other
@@ -1021,7 +1021,10 @@ impl KmipServer {
 fn operation_requires_acl(op: KmipOperation) -> bool {
     matches!(
         op,
-        KmipOperation::Destroy
+        KmipOperation::Create
+            | KmipOperation::CreateKeyPair
+            | KmipOperation::RngRetrieve
+            | KmipOperation::Destroy
             | KmipOperation::Revoke
             | KmipOperation::Activate
             | KmipOperation::Get
@@ -1138,7 +1141,7 @@ fn negotiate_protocol_version(major: i32, minor: i32) -> (i32, i32) {
 
 /// Audit L: derive a non-PII tag for a caller identity to log instead of
 /// the raw identity.
-fn log_identity_tag(identity: Option<&str>, hash_in_logs: bool) -> String {
+pub(crate) fn log_identity_tag(identity: Option<&str>, hash_in_logs: bool) -> String {
     match identity {
         None => "<anon>".to_string(),
         Some(id) => {
@@ -2499,7 +2502,7 @@ mod tests {
         };
         let resp = dispatch_operation(&req, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     // -----------------------------------------------------------------------
@@ -3229,8 +3232,8 @@ mod tests {
             }
         }
 
-        // Owner-only policy, auth disabled so caller_identity flows from
-        // the optional client-side token without a real credential check.
+        // Owner-only policy; identity comes from the pre-authenticated
+        // (mTLS) path since auth-disabled tokens no longer set one.
         let cfg = KmipServerConfig {
             listen_addr: "127.0.0.1:5696".to_string(),
             max_message_size: 1_048_576,
@@ -3244,14 +3247,13 @@ mod tests {
                 owner: "alice".to_string(),
             });
 
-        // Create a key (Create is not ACL-gated — only destructive ops are).
-        let create_resp = server.process_message_with_auth(&build_create_request(), Some("alice"));
+        let create_resp = server.process_message_with_identity(&build_create_request(), "alice");
         let id = extract_unique_id(&create_resp).expect("create must succeed");
 
         // Non-owner tries to Destroy — ACL denies before the handler runs.
-        let mallory = server.process_message_with_auth(
+        let mallory = server.process_message_with_identity(
             &build_op_request(KmipOperation::Destroy, &id),
-            Some("mallory"),
+            "mallory",
         );
         assert_eq!(
             extract_result_status(&mallory),
@@ -3263,10 +3265,8 @@ mod tests {
         );
 
         // Owner is permitted.
-        let alice = server.process_message_with_auth(
-            &build_op_request(KmipOperation::Destroy, &id),
-            Some("alice"),
-        );
+        let alice = server
+            .process_message_with_identity(&build_op_request(KmipOperation::Destroy, &id), "alice");
         assert_eq!(extract_result_status(&alice), KmipResultStatus::Success);
 
         // AllowAll (default, installed by `with_defaults`) permits every op.
@@ -3275,6 +3275,70 @@ mod tests {
         let id2 = extract_unique_id(&create2).expect("create must succeed");
         let destroy2 = permissive.process_message(&build_op_request(KmipOperation::Destroy, &id2));
         assert_eq!(extract_result_status(&destroy2), KmipResultStatus::Success);
+    }
+
+    /// Create, CreateKeyPair and RNG_Retrieve consume server resources and
+    /// must go through the pluggable ACL like every other operation.
+    #[test]
+    fn acl_gates_create_create_key_pair_and_rng_retrieve() {
+        use crate::acl::{KmipAcl, KmipAclDecision};
+        struct DenyAll;
+        impl KmipAcl for DenyAll {
+            fn authorize(
+                &self,
+                _: Option<&str>,
+                _: KmipOperation,
+                _: Option<&str>,
+            ) -> KmipAclDecision {
+                KmipAclDecision::Deny(KmipResultReason::PermissionDenied)
+            }
+        }
+        let server = KmipServer::with_defaults().with_acl(DenyAll);
+        for raw in [
+            build_create_request(),
+            build_bare_op_request(KmipOperation::CreateKeyPair),
+            build_bare_op_request(KmipOperation::RngRetrieve),
+        ] {
+            let resp = server.process_message_with_identity(&raw, "mallory");
+            assert_eq!(
+                extract_result_reason(&resp),
+                Some(KmipResultReason::PermissionDenied)
+            );
+        }
+    }
+
+    /// With auth disabled a client must not be able to pick its identity
+    /// (and so the owner of what it creates) by sending a token.
+    #[test]
+    fn auth_disabled_token_does_not_become_identity() {
+        let server = KmipServer::with_defaults();
+        assert!(!server.config.require_auth);
+        let resp = server.process_message_with_auth(&build_create_request(), Some("alice"));
+        let id = extract_unique_id(&resp).expect("create must succeed");
+        let obj = server.store.get(&id).unwrap();
+        assert_eq!(obj.attributes.get("owner"), None);
+    }
+
+    /// The shared static bearer token must never become the caller
+    /// identity: it would be stored as `owner` and logged.
+    #[cfg(feature = "insecure-static-token")]
+    #[test]
+    fn static_token_identity_is_fixed_not_the_token() {
+        let _guard = EnvVarGuard::set("CRATON_HSM_ALLOW_INSECURE_STATIC_TOKEN", "1");
+        let config = KmipServerConfig {
+            require_auth: true,
+            auth_token: Some(Zeroizing::new(STRONG_TEST_TOKEN.to_string())),
+            ..KmipServerConfig::default()
+        };
+        let server = KmipServer::new(Box::new(InMemoryKeyStore::new()), config);
+        let resp =
+            server.process_message_with_auth(&build_create_request(), Some(STRONG_TEST_TOKEN));
+        let id = extract_unique_id(&resp).expect("create must succeed");
+        let obj = server.store.get(&id).unwrap();
+        assert_eq!(
+            obj.attributes.get("owner"),
+            Some(&KmipAttributeValue::Text("static-token".into()))
+        );
     }
 
     /// Helper: extract the response header's (major, minor) `ProtocolVersion`.
