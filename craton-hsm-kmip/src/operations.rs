@@ -16,6 +16,9 @@ use dashmap::DashMap;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{KmipObjectType, KmipOperation, KmipResultReason, KmipResultStatus};
+// shortcut: operation logs always hash the identity (handlers cannot see
+// `KmipOptions::hash_identity_in_logs`); thread the flag through if raw ids are needed.
+use crate::server::log_identity_tag;
 
 // ---------------------------------------------------------------------------
 // Object state
@@ -281,6 +284,21 @@ pub fn is_immutable_attribute(name: &str) -> bool {
         .any(|i| i.to_ascii_lowercase() == lname)
 }
 
+/// `owner` is server-assigned from the authenticated identity; a caller that
+/// sets it (any case) on Create/Register could hand the object to another
+/// tenant. Refused like the other immutable-attribute writes.
+fn caller_owner_error(attrs: &HashMap<String, KmipAttributeValue>) -> Option<KmipResponse> {
+    attrs
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("owner"))
+        .then(|| {
+            KmipResponse::error(
+                KmipResultReason::PermissionDenied,
+                "attribute 'owner' is assigned by the server",
+            )
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Server capability constants
 // ---------------------------------------------------------------------------
@@ -522,9 +540,9 @@ impl KmipKeyStore for InMemoryKeyStore {
         let mut entry = self
             .objects
             .get_mut(id)
-            .ok_or(KmipResultReason::ObjectNotFound)?;
+            .ok_or(KmipResultReason::ItemNotFound)?;
         if entry.state == KmipObjectState::Destroyed {
-            return Err(KmipResultReason::ObjectNotFound);
+            return Err(KmipResultReason::ItemNotFound);
         }
         if !allowed_transitions(entry.state, KmipObjectState::Active) {
             return Err(KmipResultReason::PermissionDenied);
@@ -538,9 +556,9 @@ impl KmipKeyStore for InMemoryKeyStore {
         let mut entry = self
             .objects
             .get_mut(id)
-            .ok_or(KmipResultReason::ObjectNotFound)?;
+            .ok_or(KmipResultReason::ItemNotFound)?;
         if entry.state == KmipObjectState::Destroyed {
-            return Err(KmipResultReason::ObjectNotFound);
+            return Err(KmipResultReason::ItemNotFound);
         }
         if !allowed_transitions(entry.state, KmipObjectState::Deactivated) {
             return Err(KmipResultReason::PermissionDenied);
@@ -554,9 +572,9 @@ impl KmipKeyStore for InMemoryKeyStore {
         let mut entry = self
             .objects
             .get_mut(id)
-            .ok_or(KmipResultReason::ObjectNotFound)?;
+            .ok_or(KmipResultReason::ItemNotFound)?;
         if entry.state == KmipObjectState::Destroyed {
-            return Err(KmipResultReason::ObjectNotFound);
+            return Err(KmipResultReason::ItemNotFound);
         }
         // Centralised state-machine check (audit follow-up). Every destructive
         // transition routes through `allowed_transitions` so destroy and
@@ -584,10 +602,15 @@ impl KmipKeyStore for InMemoryKeyStore {
         // type_index (small set of ids) instead of the full objects map.
         if let Some(KmipAttributeValue::Enum(ot_val)) = attributes.get("Object Type") {
             if let Some(ot) = KmipObjectType::from_u32(*ot_val) {
-                if let Some(type_ids) = self.type_index.get(&ot) {
+                // Copy the ids out so no type_index guard is held while we
+                // lock `objects`: destroy takes them in the opposite order.
+                let type_ids: Option<Vec<String>> = self
+                    .type_index
+                    .get(&ot)
+                    .map(|ids| ids.iter().map(|e| e.key().clone()).collect());
+                if let Some(type_ids) = type_ids {
                     let mut out = Vec::new();
-                    for entry in type_ids.iter() {
-                        let id = entry.key().clone();
+                    for id in type_ids {
                         if let Some(obj) = self.objects.get(&id) {
                             let obj = obj.value();
                             if obj.state == KmipObjectState::Destroyed {
@@ -721,14 +744,14 @@ impl KmipKeyStore for InMemoryKeyStore {
             Ok(id)
         } else {
             // Audit M (Register collision as existence oracle): masking the
-            // collision as `ObjectNotFound` matches the rest of the ACL
+            // collision as `ItemNotFound` matches the rest of the ACL
             // surface so an attacker who races a Register against a known
             // foreign id cannot tell duplicate-id from unauthorized. The
-            // ACL gate in `process_register` already returns ObjectNotFound
+            // ACL gate in `process_register` already returns ItemNotFound
             // when the caller is not the owner of the pre-existing id; we
             // now return the same reason on the owner path so the wire
             // response shape is uniform.
-            Err(KmipResultReason::ObjectNotFound)
+            Err(KmipResultReason::ItemNotFound)
         }
     }
 
@@ -739,7 +762,7 @@ impl KmipKeyStore for InMemoryKeyStore {
     ) -> Result<(), KmipResultReason> {
         let mut entry = match self.objects.get_mut(id) {
             Some(e) => e,
-            None => return Err(KmipResultReason::ObjectNotFound),
+            None => return Err(KmipResultReason::ItemNotFound),
         };
         // Audit C/H (Owner ACL bypass): every store implementation MUST
         // refuse to mutate the IMMUTABLE_ATTRIBUTES set, not just the
@@ -788,7 +811,7 @@ impl KmipKeyStore for InMemoryKeyStore {
     ) -> Result<(), KmipResultReason> {
         let mut entry = match self.objects.get_mut(id) {
             Some(e) => e,
-            None => return Err(KmipResultReason::ObjectNotFound),
+            None => return Err(KmipResultReason::ItemNotFound),
         };
         // Audit C/H (Owner ACL bypass) — see `add_attributes` above.
         for (k, _) in attrs.iter() {
@@ -806,7 +829,7 @@ impl KmipKeyStore for InMemoryKeyStore {
     fn delete_attributes(&self, id: &str, names: &[String]) -> Result<(), KmipResultReason> {
         let mut entry = match self.objects.get_mut(id) {
             Some(e) => e,
-            None => return Err(KmipResultReason::ObjectNotFound),
+            None => return Err(KmipResultReason::ItemNotFound),
         };
         // Audit C/H (Owner ACL bypass) — see `add_attributes` above.
         for n in names {
@@ -890,21 +913,11 @@ fn ct_str_eq(a: &str, b: &str) -> bool {
 /// or an error `KmipResponse` if denied.
 ///
 /// Security: the wire-level error returned to unauthorized callers is
-/// `ObjectNotFound`, not `PermissionDenied`, so an unauthenticated or
+/// `ItemNotFound`, not `PermissionDenied`, so an unauthenticated or
 /// other-tenant probe cannot map the keyspace by distinguishing
 /// "key exists but you can't see it" from "key doesn't exist". The real
-/// reason is still logged server-side for audit.
-fn check_owner_acl(
-    obj: &KmipStoredObject,
-    caller_identity: &Option<String>,
-) -> Result<(), KmipResponse> {
-    // Backwards-compatible legacy entrypoint. Audit-aware callers should
-    // route through `check_owner_acl_for_request` so the strict flag from
-    // the dispatcher is honoured.
-    check_owner_acl_with_options(obj, caller_identity, false)
-}
-
-/// Audit-aware variant: reads `strict_owner_acl` from the parsed request.
+/// reason is still logged server-side for audit. Honours the request's
+/// `strict_owner_acl` flag.
 fn check_owner_acl_for_request(
     obj: &KmipStoredObject,
     request: &KmipRequest,
@@ -934,21 +947,21 @@ fn check_owner_acl_with_options(
             Some(caller) => {
                 tracing::warn!(
                     target: "kmip.audit",
-                    caller = %caller,
-                    "owner ACL denied; responding with ObjectNotFound to avoid key-existence oracle"
+                    caller = %log_identity_tag(Some(caller), true),
+                    "owner ACL denied; responding with ItemNotFound to avoid key-existence oracle"
                 );
                 Err(KmipResponse::error(
-                    KmipResultReason::ObjectNotFound,
+                    KmipResultReason::ItemNotFound,
                     "object not found",
                 ))
             }
             None => {
                 tracing::warn!(
                     target: "kmip.audit",
-                    "unauthenticated access to owner-protected object; responding with ObjectNotFound"
+                    "unauthenticated access to owner-protected object; responding with ItemNotFound"
                 );
                 Err(KmipResponse::error(
-                    KmipResultReason::ObjectNotFound,
+                    KmipResultReason::ItemNotFound,
                     "object not found",
                 ))
             }
@@ -956,7 +969,7 @@ fn check_owner_acl_with_options(
     } else if strict_owner_acl && caller_identity.is_some() {
         // Audit finding (M): under `strict_owner_acl`, an authenticated
         // caller is denied access to legacy ownerless objects. The error
-        // is masked as `ObjectNotFound` for parity with the owner-mismatch
+        // is masked as `ItemNotFound` for parity with the owner-mismatch
         // branch above so the wire response does not become an existence
         // oracle for ownerless keys.
         tracing::warn!(
@@ -964,7 +977,7 @@ fn check_owner_acl_with_options(
             "strict_owner_acl: denying access to ownerless object"
         );
         Err(KmipResponse::error(
-            KmipResultReason::ObjectNotFound,
+            KmipResultReason::ItemNotFound,
             "object not found",
         ))
     } else {
@@ -977,14 +990,13 @@ fn check_owner_acl_with_options(
 fn acl_checked_transition(
     store: &dyn KmipKeyStore,
     id: &str,
-    caller_identity: &Option<String>,
-    _operation_name: &str,
+    request: &KmipRequest,
     mutate: impl FnOnce(&str, &dyn KmipKeyStore) -> KmipResponse,
 ) -> KmipResponse {
     // Verify ACL before proceeding. The window between check and mutation
     // is minimized by performing them in sequence without yielding.
     if let Some(obj) = store.get(id) {
-        if let Err(resp) = check_owner_acl(&obj, caller_identity) {
+        if let Err(resp) = check_owner_acl_for_request(&obj, request) {
             return resp;
         }
     }
@@ -1037,8 +1049,8 @@ pub fn process_create(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> Km
     // proper key-pair generation which is not yet implemented.
     if let Some(alg) = algo {
         match alg {
-            0x01 => {
-                // 3DES
+            0x02 => {
+                // 3DES (KMIP enum 0x01 is single DES, refused below)
                 if key_len != 128 && key_len != 192 {
                     return KmipResponse::error(
                         KmipResultReason::InvalidField,
@@ -1071,19 +1083,21 @@ pub fn process_create(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> Km
         );
     }
 
-    if key_len % 8 != 0 || key_len < 128 {
+    // Upper bound applies whatever the algorithm: the length drives the
+    // allocation below, so an unbounded value is a remote OOM.
+    if key_len % 8 != 0 || !(128..=4096).contains(&key_len) {
         return KmipResponse::error(
             KmipResultReason::InvalidField,
-            "Cryptographic Length must be a multiple of 8 and at least 128 bits",
+            "Cryptographic Length must be a multiple of 8 between 128 and 4096 bits",
         );
     }
 
-    // Auto-attach the authenticated caller as `owner` if the request did not
-    // set one. Without this, Create produces world-readable objects (M5).
-    if !attrs.contains_key("owner") {
-        if let Some(caller) = request.caller_identity.clone() {
-            attrs.insert("owner".to_string(), KmipAttributeValue::Text(caller));
-        }
+    if let Some(resp) = caller_owner_error(&attrs) {
+        return resp;
+    }
+    // The authenticated caller always owns what it creates (M5).
+    if let Some(caller) = request.caller_identity.clone() {
+        attrs.insert("owner".to_string(), KmipAttributeValue::Text(caller));
     }
 
     // Generate random key material via a positive-bounded u32 so the
@@ -1104,7 +1118,7 @@ pub fn process_create(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> Km
     tracing::info!(
         kmip.op = "Create",
         kmip.unique_id = %id,
-        kmip.caller = ?request.caller_identity,
+        kmip.caller = %log_identity_tag(request.caller_identity.as_deref(), true),
         kmip.key_len_bits = key_len,
         "KMIP Create succeeded"
     );
@@ -1126,10 +1140,9 @@ pub fn process_get(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> KmipR
     };
 
     match key_store.get(id) {
-        Some(obj) if obj.state == KmipObjectState::Destroyed => KmipResponse::error(
-            KmipResultReason::ObjectNotFound,
-            "object has been destroyed",
-        ),
+        Some(obj) if obj.state == KmipObjectState::Destroyed => {
+            KmipResponse::error(KmipResultReason::ItemNotFound, "object has been destroyed")
+        }
         Some(mut obj) => {
             if let Err(resp) = check_owner_acl_for_request(&obj, request) {
                 return resp;
@@ -1144,7 +1157,7 @@ pub fn process_get(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> KmipR
             resp.key_material = obj.key_material.take();
             resp
         }
-        None => KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found"),
+        None => KmipResponse::error(KmipResultReason::ItemNotFound, "object not found"),
     }
 }
 
@@ -1161,25 +1174,21 @@ pub fn process_activate(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> 
     };
 
     // ACL-checked state transition: verify ownership and activate atomically.
-    let caller = request.caller_identity.clone();
-    acl_checked_transition(
-        key_store,
-        id,
-        &request.caller_identity,
-        "Activate",
-        move |id, store| match store.activate(id) {
+    let caller = log_identity_tag(request.caller_identity.as_deref(), true);
+    acl_checked_transition(key_store, id, request, move |id, store| {
+        match store.activate(id) {
             Ok(()) => {
                 tracing::info!(
                     kmip.op = "Activate",
                     kmip.unique_id = %id,
-                    kmip.caller = ?caller,
+                    kmip.caller = %caller,
                     "KMIP Activate succeeded"
                 );
                 KmipResponse::success(id)
             }
             Err(reason) => KmipResponse::error(reason, &format!("activate failed for {id}")),
-        },
-    )
+        }
+    })
 }
 
 /// Process a Revoke operation.
@@ -1195,25 +1204,21 @@ pub fn process_revoke(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> Km
     };
 
     // ACL-checked state transition: verify ownership and revoke atomically.
-    let caller = request.caller_identity.clone();
-    acl_checked_transition(
-        key_store,
-        id,
-        &request.caller_identity,
-        "Revoke",
-        move |id, store| match store.revoke(id) {
+    let caller = log_identity_tag(request.caller_identity.as_deref(), true);
+    acl_checked_transition(key_store, id, request, move |id, store| {
+        match store.revoke(id) {
             Ok(()) => {
                 tracing::info!(
                     kmip.op = "Revoke",
                     kmip.unique_id = %id,
-                    kmip.caller = ?caller,
+                    kmip.caller = %caller,
                     "KMIP Revoke succeeded"
                 );
                 KmipResponse::success(id)
             }
             Err(reason) => KmipResponse::error(reason, &format!("revoke failed for {id}")),
-        },
-    )
+        }
+    })
 }
 
 /// Process a Destroy operation.
@@ -1229,25 +1234,21 @@ pub fn process_destroy(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> K
     };
 
     // ACL-checked state transition: verify ownership and destroy atomically.
-    let caller = request.caller_identity.clone();
-    acl_checked_transition(
-        key_store,
-        id,
-        &request.caller_identity,
-        "Destroy",
-        move |id, store| match store.destroy(id) {
+    let caller = log_identity_tag(request.caller_identity.as_deref(), true);
+    acl_checked_transition(key_store, id, request, move |id, store| {
+        match store.destroy(id) {
             Ok(()) => {
                 tracing::info!(
                     kmip.op = "Destroy",
                     kmip.unique_id = %id,
-                    kmip.caller = ?caller,
+                    kmip.caller = %caller,
                     "KMIP Destroy succeeded"
                 );
                 KmipResponse::success(id)
             }
             Err(reason) => KmipResponse::error(reason, &format!("destroy failed for {id}")),
-        },
-    )
+        }
+    })
 }
 
 /// Process a Query operation: return server capabilities.
@@ -1274,7 +1275,7 @@ pub fn process_query(_request: &KmipRequest, _key_store: &dyn KmipKeyStore) -> K
 /// Process a GetAttributes operation: return attributes for a given object.
 ///
 /// Owner ACL is enforced: a caller that is not the object's owner receives a
-/// `PermissionDenied` (or, for a non-existent object, `ObjectNotFound`). This
+/// `PermissionDenied` (or, for a non-existent object, `ItemNotFound`). This
 /// closes the metadata-leak cross-tenant gap reported as audit finding H6.
 pub fn process_get_attributes(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> KmipResponse {
     let id = match &request.unique_id {
@@ -1290,7 +1291,7 @@ pub fn process_get_attributes(request: &KmipRequest, key_store: &dyn KmipKeyStor
     let obj = match key_store.get(id) {
         Some(o) => o,
         None => {
-            return KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found");
+            return KmipResponse::error(KmipResultReason::ItemNotFound, "object not found");
         }
     };
     if let Err(resp) = check_owner_acl_for_request(&obj, request) {
@@ -1303,7 +1304,7 @@ pub fn process_get_attributes(request: &KmipRequest, key_store: &dyn KmipKeyStor
             resp.attributes = attrs;
             resp
         }
-        None => KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found"),
+        None => KmipResponse::error(KmipResultReason::ItemNotFound, "object not found"),
     }
 }
 
@@ -1319,8 +1320,8 @@ pub fn process_get_attributes(request: &KmipRequest, key_store: &dyn KmipKeyStor
 ///
 /// If a non-destroyed object already exists under `unique_id`, the owner ACL
 /// is consulted to decide whether the caller is permitted to replace it. A
-/// non-owner receives `ObjectNotFound` (the same masking pattern used
-/// everywhere else in this module — see [`check_owner_acl`]) so that
+/// non-owner receives `ItemNotFound` (the same masking pattern used
+/// everywhere else in this module — see [`check_owner_acl_for_request`]) so that
 /// Register cannot be abused as a key-existence oracle for cross-tenant
 /// identifiers.
 pub fn process_register(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> KmipResponse {
@@ -1339,7 +1340,7 @@ pub fn process_register(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> 
     // attacker cannot overwrite — or probe the existence of — another
     // tenant's object. `process_create` generates a fresh ID and therefore
     // cannot collide, but Register is caller-chosen. We intentionally return
-    // the same `ObjectNotFound` reason the rest of the ACL layer uses to
+    // the same `ItemNotFound` reason the rest of the ACL layer uses to
     // avoid turning Register into an existence oracle.
     if let Some(existing) = key_store.get(&id) {
         if let Err(resp) = check_owner_acl_for_request(&existing, request) {
@@ -1389,13 +1390,12 @@ pub fn process_register(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> 
         }
     }
 
-    // Auto-attach the authenticated caller as `owner` if Register did not
-    // specify one. Without this, Register could produce world-readable
-    // objects (audit finding M5).
-    if !attrs.contains_key("owner") {
-        if let Some(caller) = request.caller_identity.clone() {
-            attrs.insert("owner".to_string(), KmipAttributeValue::Text(caller));
-        }
+    if let Some(resp) = caller_owner_error(&attrs) {
+        return resp;
+    }
+    // The authenticated caller always owns what it registers (M5).
+    if let Some(caller) = request.caller_identity.clone() {
+        attrs.insert("owner".to_string(), KmipAttributeValue::Text(caller));
     }
 
     match key_store.register(id, object_type, key_material, attrs) {
@@ -1403,7 +1403,7 @@ pub fn process_register(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> 
             tracing::info!(
                 kmip.op = "Register",
                 kmip.unique_id = %new_id,
-                kmip.caller = ?request.caller_identity,
+                kmip.caller = %log_identity_tag(request.caller_identity.as_deref(), true),
                 "KMIP Register succeeded"
             );
             let mut resp = KmipResponse::success(&new_id);
@@ -1430,14 +1430,11 @@ pub fn process_check(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> Kmi
     let obj = match key_store.get(id) {
         Some(o) => o,
         None => {
-            return KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found");
+            return KmipResponse::error(KmipResultReason::ItemNotFound, "object not found");
         }
     };
     if obj.state == KmipObjectState::Destroyed {
-        return KmipResponse::error(
-            KmipResultReason::ObjectNotFound,
-            "object has been destroyed",
-        );
+        return KmipResponse::error(KmipResultReason::ItemNotFound, "object has been destroyed");
     }
     if let Err(resp) = check_owner_acl_for_request(&obj, request) {
         return resp;
@@ -1485,7 +1482,7 @@ pub fn process_add_attribute(request: &KmipRequest, key_store: &dyn KmipKeyStore
     let obj = match key_store.get(id) {
         Some(o) => o,
         None => {
-            return KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found");
+            return KmipResponse::error(KmipResultReason::ItemNotFound, "object not found");
         }
     };
     if let Err(resp) = check_owner_acl_for_request(&obj, request) {
@@ -1546,7 +1543,7 @@ pub fn process_add_attribute(request: &KmipRequest, key_store: &dyn KmipKeyStore
             tracing::info!(
                 kmip.op = "AddAttribute",
                 kmip.unique_id = %id,
-                kmip.caller = ?request.caller_identity,
+                kmip.caller = %log_identity_tag(request.caller_identity.as_deref(), true),
                 "KMIP AddAttribute succeeded"
             );
             KmipResponse::success(id)
@@ -1599,8 +1596,7 @@ pub fn process_locate(request: &KmipRequest, key_store: &dyn KmipKeyStore) -> Km
     // avoid cloning every object on the hot path. Stop accumulating once
     // the per-response cap is reached and emit a `Locate-Truncated` flag so
     // the caller knows the result was clipped.
-    let caller = request.caller_identity.clone();
-    let probe = |obj: &KmipStoredObject| check_owner_acl(obj, &caller).is_ok();
+    let probe = |obj: &KmipStoredObject| check_owner_acl_for_request(obj, request).is_ok();
     let mut filtered: Vec<String> = Vec::new();
     let mut truncated = false;
     for id in ids {
@@ -1846,7 +1842,7 @@ pub fn process_derive_key(request: &KmipRequest, key_store: &dyn KmipKeyStore) -
         Some(o) if o.state != KmipObjectState::Destroyed => o,
         _ => {
             return KmipResponse::error(
-                KmipResultReason::ObjectNotFound,
+                KmipResultReason::ItemNotFound,
                 "DeriveKey: input key not found",
             );
         }
@@ -1931,7 +1927,7 @@ pub fn process_modify_attribute(
     let obj = match key_store.get(&id) {
         Some(o) => o,
         None => {
-            return KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found");
+            return KmipResponse::error(KmipResultReason::ItemNotFound, "object not found");
         }
     };
     if let Err(resp) = check_owner_acl_for_request(&obj, request) {
@@ -1988,7 +1984,7 @@ pub fn process_delete_attribute(
     let obj = match key_store.get(&id) {
         Some(o) => o,
         None => {
-            return KmipResponse::error(KmipResultReason::ObjectNotFound, "object not found");
+            return KmipResponse::error(KmipResultReason::ItemNotFound, "object not found");
         }
     };
     if let Err(resp) = check_owner_acl_for_request(&obj, request) {
@@ -2124,7 +2120,7 @@ mod tests {
         let store = make_store();
         let resp = process_get(&get_request("nonexistent"), &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -2189,7 +2185,7 @@ mod tests {
         process_destroy(&destroy_request(&id), &store);
         let resp = process_destroy(&destroy_request(&id), &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -2201,7 +2197,7 @@ mod tests {
         process_destroy(&destroy_request(&id), &store);
         let resp = process_get(&get_request(&id), &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -2415,7 +2411,7 @@ mod tests {
         };
         let resp = process_get_attributes(&req, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -2500,12 +2496,12 @@ mod tests {
         process_register(&req, &store);
         let resp = process_register(&req, &store);
         // Audit M (existence oracle): duplicate-id collisions now mask as
-        // `ObjectNotFound` to match the ACL-deny shape elsewhere in the
+        // `ItemNotFound` to match the ACL-deny shape elsewhere in the
         // module. Previously this returned `InvalidMessage`, which let a
         // probing client distinguish "id taken by another tenant" from
         // "id available".
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -2662,10 +2658,8 @@ mod tests {
         let req = KmipRequest {
             operation: KmipOperation::Register,
             unique_id: Some("owned-key".to_string()),
-            attributes: vec![KmipAttribute {
-                name: "owner".into(),
-                value: KmipAttributeValue::Text("alice".into()),
-            }],
+            // owner is assigned from the caller, never from attributes.
+            attributes: vec![],
             caller_identity: Some("alice".to_string()),
             strict_owner_acl: false,
         };
@@ -2689,11 +2683,9 @@ mod tests {
         let req = KmipRequest {
             operation: KmipOperation::Register,
             unique_id: Some("owned-key2".to_string()),
-            attributes: vec![KmipAttribute {
-                name: "owner".into(),
-                value: KmipAttributeValue::Text("alice".into()),
-            }],
-            caller_identity: None,
+            // owner is assigned from the caller, never from attributes.
+            attributes: vec![],
+            caller_identity: Some("alice".to_string()),
             strict_owner_acl: false,
         };
         process_register(&req, &store);
@@ -2707,9 +2699,9 @@ mod tests {
         };
         let resp = process_get(&get, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound to avoid a
+        // ACL denials are reported as ItemNotFound to avoid a
         // key-existence oracle across tenants.
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     /// Unauthenticated access to an owner-protected object is denied.
@@ -2719,11 +2711,9 @@ mod tests {
         let req = KmipRequest {
             operation: KmipOperation::Register,
             unique_id: Some("owned-key3".to_string()),
-            attributes: vec![KmipAttribute {
-                name: "owner".into(),
-                value: KmipAttributeValue::Text("alice".into()),
-            }],
-            caller_identity: None,
+            // owner is assigned from the caller, never from attributes.
+            attributes: vec![],
+            caller_identity: Some("alice".to_string()),
             strict_owner_acl: false,
         };
         process_register(&req, &store);
@@ -2737,8 +2727,8 @@ mod tests {
         };
         let resp = process_get(&get, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound (see check_owner_acl).
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        // ACL denials are reported as ItemNotFound (see check_owner_acl_for_request).
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     // -----------------------------------------------------------------------
@@ -2876,8 +2866,8 @@ mod tests {
         };
         let resp = process_get_attributes(&req, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound (see check_owner_acl).
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        // ACL denials are reported as ItemNotFound (see check_owner_acl_for_request).
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -2933,7 +2923,7 @@ mod tests {
         };
         let resp = process_check(&req, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -3068,8 +3058,8 @@ mod tests {
         };
         let resp = process_activate(&request, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound (see check_owner_acl).
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        // ACL denials are reported as ItemNotFound (see check_owner_acl_for_request).
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -3113,8 +3103,8 @@ mod tests {
         };
         let resp = process_revoke(&request, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound (see check_owner_acl).
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        // ACL denials are reported as ItemNotFound (see check_owner_acl_for_request).
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -3136,8 +3126,8 @@ mod tests {
         };
         let resp = process_destroy(&request, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound (see check_owner_acl).
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        // ACL denials are reported as ItemNotFound (see check_owner_acl_for_request).
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -3159,8 +3149,8 @@ mod tests {
         };
         let resp = process_destroy(&request, &store);
         assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-        // ACL denials are reported as ObjectNotFound (see check_owner_acl).
-        assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+        // ACL denials are reported as ItemNotFound (see check_owner_acl_for_request).
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
     }
 
     #[test]
@@ -3488,5 +3478,147 @@ mod tests {
         let new_id = resp.unique_id.expect("new id");
         let obj = store.get(&new_id).unwrap();
         assert_eq!(obj.key_material.as_ref().unwrap().len(), 32);
+    }
+
+    /// Destroy (objects write guard -> type_index) racing Locate
+    /// (type_index guard -> objects) must not deadlock.
+    #[test]
+    fn destroy_and_locate_concurrently_do_not_deadlock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let store = Arc::new(make_store());
+        for _ in 0..256 {
+            store.create(KmipObjectType::SymmetricKey, vec![0u8; 16], HashMap::new());
+        }
+        let (tx, rx) = mpsc::channel();
+        let s = store.clone();
+        let t = tx.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                let id = s.create(KmipObjectType::SymmetricKey, vec![0u8; 16], HashMap::new());
+                s.destroy(&id).unwrap();
+            }
+            t.send(()).unwrap();
+        });
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let mut filter = HashMap::new();
+            filter.insert(
+                "Object Type".to_string(),
+                KmipAttributeValue::Enum(KmipObjectType::SymmetricKey.to_u32()),
+            );
+            for _ in 0..20_000 {
+                s.locate(&filter);
+            }
+            tx.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(60))
+                .expect("Destroy/Locate deadlocked");
+        }
+    }
+
+    /// Create must not allocate an arbitrarily large key (OOM guard).
+    #[test]
+    fn create_rejects_key_length_over_4096_bits() {
+        let store = make_store();
+        let len = |bits| {
+            process_create(
+                &create_request(vec![KmipAttribute {
+                    name: "Cryptographic Length".into(),
+                    value: KmipAttributeValue::Integer(bits),
+                }]),
+                &store,
+            )
+        };
+        assert_eq!(len(4096).status, KmipResultStatus::Success);
+        assert_eq!(len(4104).reason, Some(KmipResultReason::InvalidField));
+        assert_eq!(len(1 << 20).reason, Some(KmipResultReason::InvalidField));
+        // 3DES is enum 2 in the spec (1 is single DES, which is refused).
+        let alg = |v| {
+            process_create(
+                &create_request(vec![
+                    KmipAttribute {
+                        name: "Cryptographic Algorithm".into(),
+                        value: KmipAttributeValue::Enum(v),
+                    },
+                    KmipAttribute {
+                        name: "Cryptographic Length".into(),
+                        value: KmipAttributeValue::Integer(192),
+                    },
+                ]),
+                &store,
+            )
+        };
+        assert_eq!(alg(2).status, KmipResultStatus::Success);
+        assert_eq!(alg(1).reason, Some(KmipResultReason::InvalidField));
+    }
+
+    /// A caller may not plant an `owner` (any case) on Create or Register:
+    /// that would hand the object to another tenant.
+    #[test]
+    fn create_and_register_reject_caller_supplied_owner() {
+        let store = make_store();
+        for name in ["owner", "Owner"] {
+            let owner = KmipAttribute {
+                name: name.into(),
+                value: KmipAttributeValue::Text("bob".into()),
+            };
+            let mut create = create_request(vec![owner.clone()]);
+            create.caller_identity = Some("alice".into());
+            let resp = process_create(&create, &store);
+            assert_eq!(
+                resp.reason,
+                Some(KmipResultReason::PermissionDenied),
+                "{name}"
+            );
+
+            let register = KmipRequest {
+                operation: KmipOperation::Register,
+                unique_id: Some(format!("reg-{name}")),
+                attributes: vec![owner],
+                caller_identity: Some("alice".into()),
+                strict_owner_acl: false,
+            };
+            let resp = process_register(&register, &store);
+            assert_eq!(
+                resp.reason,
+                Some(KmipResultReason::PermissionDenied),
+                "{name}"
+            );
+        }
+    }
+
+    /// strict_owner_acl must hide ownerless objects from Activate, Revoke,
+    /// Destroy and Locate, not only from Get.
+    #[test]
+    fn strict_owner_acl_applies_to_transitions_and_locate() {
+        let store = make_store();
+        let fresh = || store.create(KmipObjectType::SymmetricKey, vec![0u8; 32], HashMap::new());
+        let req = |op, id: Option<String>| KmipRequest {
+            operation: op,
+            unique_id: id,
+            attributes: vec![],
+            caller_identity: Some("alice".into()),
+            strict_owner_acl: true,
+        };
+        let a = fresh();
+        let resp = process_activate(&req(KmipOperation::Activate, Some(a.clone())), &store);
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
+        assert_eq!(store.get(&a).unwrap().state, KmipObjectState::PreActive);
+
+        let r = fresh();
+        store.activate(&r).unwrap();
+        let resp = process_revoke(&req(KmipOperation::Revoke, Some(r.clone())), &store);
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
+        assert_eq!(store.get(&r).unwrap().state, KmipObjectState::Active);
+
+        let d = fresh();
+        let resp = process_destroy(&req(KmipOperation::Destroy, Some(d.clone())), &store);
+        assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
+        assert_eq!(store.get(&d).unwrap().state, KmipObjectState::PreActive);
+
+        let resp = process_locate(&req(KmipOperation::Locate, None), &store);
+        assert!(resp.located_ids.is_empty(), "{:?}", resp.located_ids);
     }
 }

@@ -13,7 +13,7 @@
 //!    KMIP 1.4 § 4.21 enforcement that `Destroy` on an Active key is
 //!    rejected unless the key has been revoked first.
 //! 4. GetAttributes on a non-existent UniqueIdentifier returns
-//!    `ItemNotFound` (mapped here to `ObjectNotFound`).
+//!    `ItemNotFound` (mapped here to `ItemNotFound`).
 //! 5. `Locate` with a non-matching filter returns an empty list, not an
 //!    error.
 
@@ -297,8 +297,8 @@ fn get_attributes_nonexistent_returns_not_found() {
     let req = make_request(KmipOperation::GetAttributes, Some("kmip-does-not-exist"));
     let resp = process_get_attributes(&req, &store);
     assert_eq!(resp.status, KmipResultStatus::OperationFailed);
-    // KMIP "Item Not Found" maps to our ObjectNotFound variant.
-    assert_eq!(resp.reason, Some(KmipResultReason::ObjectNotFound));
+    // KMIP "Item Not Found" maps to our ItemNotFound variant.
+    assert_eq!(resp.reason, Some(KmipResultReason::ItemNotFound));
 }
 
 // ---------------------------------------------------------------------------

@@ -86,8 +86,8 @@ impl KmipTag {
             Self::Attribute => 0x0042_0008,
             Self::AttributeName => 0x0042_000A,
             Self::AttributeValue => 0x0042_000B,
-            Self::CryptographicAlgorithm => 0x0042_0028,
-            Self::CryptographicLength => 0x0042_002A,
+            Self::CryptographicAlgorithm => 0x0042_002C,
+            Self::CryptographicLength => 0x0042_002E,
             Self::Name => 0x0042_0053,
             Self::NameValue => 0x0042_0055,
             Self::NameType => 0x0042_0054,
@@ -95,10 +95,10 @@ impl KmipTag {
             Self::ResponseHeader => 0x0042_007A,
             Self::RequestMessage => 0x0042_0078,
             Self::ResponseMessage => 0x0042_007B,
-            Self::BatchItem => 0x0042_000D,
+            Self::BatchItem => 0x0042_000F,
             Self::ResultStatus => 0x0042_007F,
-            Self::ResultReason => 0x0042_0080,
-            Self::ResultMessage => 0x0042_0081,
+            Self::ResultReason => 0x0042_007E,
+            Self::ResultMessage => 0x0042_007D,
             Self::KeyBlock => 0x0042_0040,
             Self::KeyValue => 0x0042_0045,
             Self::KeyMaterial => 0x0042_0043,
@@ -106,8 +106,8 @@ impl KmipTag {
             Self::ProtocolVersionMajor => 0x0042_006A,
             Self::ProtocolVersionMinor => 0x0042_006B,
             Self::TimeStamp => 0x0042_0092,
-            Self::BatchCount => 0x0042_000E,
-            Self::ClientCorrelationValue => 0x0042_009A,
+            Self::BatchCount => 0x0042_000D,
+            Self::ClientCorrelationValue => 0x0042_0105,
         }
     }
 
@@ -121,8 +121,8 @@ impl KmipTag {
             0x0042_0008 => Some(Self::Attribute),
             0x0042_000A => Some(Self::AttributeName),
             0x0042_000B => Some(Self::AttributeValue),
-            0x0042_0028 => Some(Self::CryptographicAlgorithm),
-            0x0042_002A => Some(Self::CryptographicLength),
+            0x0042_002C => Some(Self::CryptographicAlgorithm),
+            0x0042_002E => Some(Self::CryptographicLength),
             0x0042_0053 => Some(Self::Name),
             0x0042_0055 => Some(Self::NameValue),
             0x0042_0054 => Some(Self::NameType),
@@ -130,10 +130,10 @@ impl KmipTag {
             0x0042_007A => Some(Self::ResponseHeader),
             0x0042_0078 => Some(Self::RequestMessage),
             0x0042_007B => Some(Self::ResponseMessage),
-            0x0042_000D => Some(Self::BatchItem),
+            0x0042_000F => Some(Self::BatchItem),
             0x0042_007F => Some(Self::ResultStatus),
-            0x0042_0080 => Some(Self::ResultReason),
-            0x0042_0081 => Some(Self::ResultMessage),
+            0x0042_007E => Some(Self::ResultReason),
+            0x0042_007D => Some(Self::ResultMessage),
             0x0042_0040 => Some(Self::KeyBlock),
             0x0042_0045 => Some(Self::KeyValue),
             0x0042_0043 => Some(Self::KeyMaterial),
@@ -141,8 +141,8 @@ impl KmipTag {
             0x0042_006A => Some(Self::ProtocolVersionMajor),
             0x0042_006B => Some(Self::ProtocolVersionMinor),
             0x0042_0092 => Some(Self::TimeStamp),
-            0x0042_000E => Some(Self::BatchCount),
-            0x0042_009A => Some(Self::ClientCorrelationValue),
+            0x0042_000D => Some(Self::BatchCount),
+            0x0042_0105 => Some(Self::ClientCorrelationValue),
             _ => None,
         }
     }
@@ -211,10 +211,10 @@ impl KmipObjectType {
     /// Return the integer wire value for this object type.
     pub fn to_u32(self) -> u32 {
         match self {
-            Self::SymmetricKey => 1,
-            Self::PublicKey => 2,
-            Self::PrivateKey => 3,
-            Self::Certificate => 6,
+            Self::Certificate => 1,
+            Self::SymmetricKey => 2,
+            Self::PublicKey => 3,
+            Self::PrivateKey => 4,
             Self::SecretData => 7,
             Self::OpaqueData => 8,
         }
@@ -223,10 +223,10 @@ impl KmipObjectType {
     /// Map a wire value back to a `KmipObjectType`, or `None` if unknown.
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
-            1 => Some(Self::SymmetricKey),
-            2 => Some(Self::PublicKey),
-            3 => Some(Self::PrivateKey),
-            6 => Some(Self::Certificate),
+            1 => Some(Self::Certificate),
+            2 => Some(Self::SymmetricKey),
+            3 => Some(Self::PublicKey),
+            4 => Some(Self::PrivateKey),
             7 => Some(Self::SecretData),
             8 => Some(Self::OpaqueData),
             _ => None,
@@ -315,8 +315,9 @@ impl KmipOperation {
             Self::Create => 1,
             Self::CreateKeyPair => 2,
             Self::Register => 3,
-            Self::DeriveKey => 4,
+            Self::DeriveKey => 5,
             Self::Locate => 8,
+            Self::Check => 9,
             Self::Get => 10,
             Self::GetAttributes => 11,
             Self::AddAttribute => 13,
@@ -326,7 +327,6 @@ impl KmipOperation {
             Self::Revoke => 19,
             Self::Destroy => 20,
             Self::Query => 24,
-            Self::Check => 25,
             Self::Encrypt => 31,
             Self::Decrypt => 32,
             Self::Sign => 33,
@@ -343,8 +343,9 @@ impl KmipOperation {
             1 => Some(Self::Create),
             2 => Some(Self::CreateKeyPair),
             3 => Some(Self::Register),
-            4 => Some(Self::DeriveKey),
+            5 => Some(Self::DeriveKey),
             8 => Some(Self::Locate),
+            9 => Some(Self::Check),
             10 => Some(Self::Get),
             11 => Some(Self::GetAttributes),
             13 => Some(Self::AddAttribute),
@@ -354,7 +355,6 @@ impl KmipOperation {
             19 => Some(Self::Revoke),
             20 => Some(Self::Destroy),
             24 => Some(Self::Query),
-            25 => Some(Self::Check),
             31 => Some(Self::Encrypt),
             32 => Some(Self::Decrypt),
             33 => Some(Self::Sign),
@@ -423,7 +423,7 @@ impl KmipCryptographicAlgorithm {
             Self::AES => 3,
             Self::RSA => 4,
             Self::ECDSA => 6,
-            Self::HMAC_SHA256 => 17,
+            Self::HMAC_SHA256 => 9,
         }
     }
 
@@ -433,7 +433,7 @@ impl KmipCryptographicAlgorithm {
             3 => Some(Self::AES),
             4 => Some(Self::RSA),
             6 => Some(Self::ECDSA),
-            17 => Some(Self::HMAC_SHA256),
+            9 => Some(Self::HMAC_SHA256),
             _ => None,
         }
     }
@@ -513,15 +513,12 @@ impl fmt::Display for KmipResultStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KmipResultReason {
-    /// Named item (e.g. attribute) was not found on the target object.
+    /// `Item Not Found`: the target object, or a named attribute on it, does
+    /// not exist (also returned for owner-ACL denials, see `operations::check_owner_acl_for_request`).
     ItemNotFound,
-    /// Caller is authenticated but not authorized for this operation.
-    NotAuthorized,
     /// Caller is authorized to speak to the server but not to touch this
     /// specific object.
     PermissionDenied,
-    /// Target object does not exist.
-    ObjectNotFound,
     /// Cryptographic operation (e.g. sign, wrap) failed at a lower layer.
     CryptographicFailure,
     /// Wire-format or top-level framing problem with the request.
@@ -543,14 +540,12 @@ impl KmipResultReason {
     /// Return the integer wire value for this reason.
     pub fn to_u32(self) -> u32 {
         match self {
-            Self::ItemNotFound => 1,
-            Self::NotAuthorized => 3,
-            Self::PermissionDenied => 4,
-            Self::ObjectNotFound => 5,
-            Self::CryptographicFailure => 11,
-            Self::InvalidMessage => 15,
-            Self::InvalidField => 19,
-            Self::OperationNotSupported => 20,
+            Self::ItemNotFound => 0x01,
+            Self::InvalidMessage => 0x04,
+            Self::OperationNotSupported => 0x05,
+            Self::InvalidField => 0x07,
+            Self::CryptographicFailure => 0x0A,
+            Self::PermissionDenied => 0x0C,
             // KMIP 2.1 §6.7 — `General Failure` is reserved at 0x100 in
             // the OASIS-published code table.
             Self::GeneralFailure => 0x100,
@@ -560,14 +555,12 @@ impl KmipResultReason {
     /// Map a wire value back to a `KmipResultReason`.
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
-            1 => Some(Self::ItemNotFound),
-            3 => Some(Self::NotAuthorized),
-            4 => Some(Self::PermissionDenied),
-            5 => Some(Self::ObjectNotFound),
-            11 => Some(Self::CryptographicFailure),
-            15 => Some(Self::InvalidMessage),
-            19 => Some(Self::InvalidField),
-            20 => Some(Self::OperationNotSupported),
+            0x01 => Some(Self::ItemNotFound),
+            0x04 => Some(Self::InvalidMessage),
+            0x05 => Some(Self::OperationNotSupported),
+            0x07 => Some(Self::InvalidField),
+            0x0A => Some(Self::CryptographicFailure),
+            0x0C => Some(Self::PermissionDenied),
             0x100 => Some(Self::GeneralFailure),
             _ => None,
         }
@@ -578,9 +571,7 @@ impl fmt::Display for KmipResultReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
             Self::ItemNotFound => "ItemNotFound",
-            Self::NotAuthorized => "NotAuthorized",
             Self::PermissionDenied => "PermissionDenied",
-            Self::ObjectNotFound => "ObjectNotFound",
             Self::CryptographicFailure => "CryptographicFailure",
             Self::InvalidMessage => "InvalidMessage",
             Self::InvalidField => "InvalidField",
@@ -724,9 +715,7 @@ mod tests {
     fn result_reason_roundtrip() {
         let reasons = [
             KmipResultReason::ItemNotFound,
-            KmipResultReason::NotAuthorized,
             KmipResultReason::PermissionDenied,
-            KmipResultReason::ObjectNotFound,
             KmipResultReason::CryptographicFailure,
             KmipResultReason::InvalidMessage,
         ];
@@ -749,6 +738,109 @@ mod tests {
             format!("{}", KmipResultReason::InvalidMessage),
             "InvalidMessage"
         );
+    }
+
+    /// Literal values from the OASIS KMIP 1.4 / 2.x tag and enumeration
+    /// tables. Not a round-trip: a wrong constant on both sides fails here.
+    #[test]
+    fn wire_values_match_oasis_spec() {
+        use KmipTag as T;
+        for (tag, v) in [
+            (T::Attribute, 0x42_0008),
+            (T::AttributeName, 0x42_000A),
+            (T::AttributeValue, 0x42_000B),
+            (T::BatchCount, 0x42_000D),
+            (T::BatchItem, 0x42_000F),
+            (T::CryptographicAlgorithm, 0x42_002C),
+            (T::CryptographicLength, 0x42_002E),
+            (T::KeyBlock, 0x42_0040),
+            (T::KeyMaterial, 0x42_0043),
+            (T::KeyValue, 0x42_0045),
+            (T::Name, 0x42_0053),
+            (T::NameType, 0x42_0054),
+            (T::NameValue, 0x42_0055),
+            (T::ObjectType, 0x42_0057),
+            (T::Operation, 0x42_005C),
+            (T::ProtocolVersion, 0x42_0069),
+            (T::ProtocolVersionMajor, 0x42_006A),
+            (T::ProtocolVersionMinor, 0x42_006B),
+            (T::RequestHeader, 0x42_0077),
+            (T::RequestMessage, 0x42_0078),
+            (T::ResponseHeader, 0x42_007A),
+            (T::ResponseMessage, 0x42_007B),
+            (T::ResultMessage, 0x42_007D),
+            (T::ResultReason, 0x42_007E),
+            (T::ResultStatus, 0x42_007F),
+            (T::TemplateAttribute, 0x42_0091),
+            (T::TimeStamp, 0x42_0092),
+            (T::UniqueIdentifier, 0x42_0094),
+            (T::ClientCorrelationValue, 0x42_0105),
+        ] {
+            assert_eq!(tag.to_u32(), v, "tag {tag}");
+            assert_eq!(T::from_u32(v), Some(tag), "tag {tag}");
+        }
+
+        use KmipObjectType as O;
+        for (ot, v) in [
+            (O::Certificate, 1),
+            (O::SymmetricKey, 2),
+            (O::PublicKey, 3),
+            (O::PrivateKey, 4),
+            (O::SecretData, 7),
+            (O::OpaqueData, 8),
+        ] {
+            assert_eq!(ot.to_u32(), v, "object type {ot}");
+            assert_eq!(O::from_u32(v), Some(ot), "object type {ot}");
+        }
+
+        use KmipOperation as Op;
+        for (op, v) in [
+            (Op::Create, 0x01),
+            (Op::CreateKeyPair, 0x02),
+            (Op::Register, 0x03),
+            (Op::DeriveKey, 0x05),
+            (Op::Locate, 0x08),
+            (Op::Check, 0x09),
+            (Op::Get, 0x0A),
+            (Op::GetAttributes, 0x0B),
+            (Op::AddAttribute, 0x0D),
+            (Op::ModifyAttribute, 0x0E),
+            (Op::DeleteAttribute, 0x0F),
+            (Op::Activate, 0x12),
+            (Op::Revoke, 0x13),
+            (Op::Destroy, 0x14),
+            (Op::Query, 0x18),
+            (Op::Encrypt, 0x1F),
+            (Op::Decrypt, 0x20),
+            (Op::Sign, 0x21),
+            (Op::SignatureVerify, 0x22),
+            (Op::MAC, 0x23),
+            (Op::MACVerify, 0x24),
+            (Op::RngRetrieve, 0x25),
+        ] {
+            assert_eq!(op.to_u32(), v, "operation {op}");
+            assert_eq!(Op::from_u32(v), Some(op), "operation {op}");
+        }
+
+        use KmipCryptographicAlgorithm as A;
+        for (alg, v) in [(A::AES, 3), (A::RSA, 4), (A::ECDSA, 6), (A::HMAC_SHA256, 9)] {
+            assert_eq!(alg.to_u32(), v, "algorithm {alg}");
+            assert_eq!(A::from_u32(v), Some(alg), "algorithm {alg}");
+        }
+
+        use KmipResultReason as R;
+        for (r, v) in [
+            (R::ItemNotFound, 0x01),
+            (R::InvalidMessage, 0x04),
+            (R::OperationNotSupported, 0x05),
+            (R::InvalidField, 0x07),
+            (R::CryptographicFailure, 0x0A),
+            (R::PermissionDenied, 0x0C),
+            (R::GeneralFailure, 0x100),
+        ] {
+            assert_eq!(r.to_u32(), v, "result reason {r}");
+            assert_eq!(R::from_u32(v), Some(r), "result reason {r}");
+        }
     }
 
     #[test]
