@@ -17,9 +17,12 @@
 //! - After each flush an integrity footer is appended:
 //!   `#MAC <hex-hmac-sha256-over-all-preceding-bytes>\n`
 //! - On load: the newest footer is verified; any trailing bytes after the
-//!   last valid footer are truncated. If no footer exists we treat that as
-//!   a cold start (warn + continue). If a footer exists but does not verify,
-//!   that's fail-closed — every known key from that file is poisoned.
+//!   last valid footer are truncated. Only an empty file is a cold start. A
+//!   non-empty file with no footer, or a footer that does not verify, is
+//!   fail-closed: every known key from that file is poisoned and no key may
+//!   advance.
+//! - Each flush writes a sibling temp file, fsyncs it, renames it over the
+//!   journal and fsyncs the directory, so a crash never leaves a torn file.
 //! - On reserve: we persist synchronously (with fsync) when the
 //!   in-memory counter catches up to the on-disk **reservation ceiling**.
 //!   Each flush writes the ceiling as `new_count + BATCH_THRESHOLD` so the
@@ -134,6 +137,8 @@ pub(crate) struct FailingFlush {
 struct FileBacked {
     path: PathBuf,
     file: File,
+    /// Holds the exclusive cross-process lock on `<path>.lock`.
+    _lock: File,
     mac_key: [u8; 32],
     /// Last known persisted counter per fingerprint (and poison flag).
     known: HashMap<[u8; 32], PersistEntry>,
@@ -210,12 +215,27 @@ impl PersistentGcmCounter {
                 HsmError::GeneralError
             })?;
 
+        // Rewrites rename a temp file over the journal; resolve symlinks so
+        // the rename replaces the real file, not the link.
+        let real_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+
         // Cross-process exclusion: two processes pointed at the same journal
-        // would race on the append-only writer, defeat the MAC, and reuse
-        // nonces. Take an exclusive OS file lock for the lifetime of this
-        // `PersistentGcmCounter`. The lock is automatically released when
-        // the file handle is dropped.
-        FileExt::try_lock_exclusive(&file).map_err(|e| {
+        // would race on the writer, defeat the MAC, and reuse nonces. Take an
+        // exclusive OS lock for the lifetime of this `PersistentGcmCounter`,
+        // released when the handle drops. The lock lives on a sidecar file
+        // because every rewrite replaces the journal file itself.
+        let mut lock_path = real_path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                tracing::error!(error=%e, path=%path.display(), "failed to open GCM counter lock file");
+                HsmError::GeneralError
+            })?;
+        FileExt::try_lock_exclusive(&lock).map_err(|e| {
             tracing::error!(
                 error=%e,
                 path=%path.display(),
@@ -267,8 +287,9 @@ impl PersistentGcmCounter {
         }
 
         let fb = FileBacked {
-            path,
+            path: real_path,
             file,
+            _lock: lock,
             mac_key,
             known,
             integrity_failed,
@@ -368,7 +389,13 @@ impl PersistentGcmCounter {
                 let ceiling = new_count
                     .saturating_add(BATCH_THRESHOLD)
                     .min(AES_GCM_NONCE_LIMIT);
-                write_record(&mut fb.file, &fb.mac_key, fp, RecordKind::Count(ceiling))?;
+                write_record(
+                    &fb.path,
+                    &mut fb.file,
+                    &fb.mac_key,
+                    fp,
+                    RecordKind::Count(ceiling),
+                )?;
                 entry.persisted = ceiling;
                 Ok(())
             }
@@ -401,7 +428,13 @@ impl PersistentGcmCounter {
                 if new_count <= entry.persisted {
                     return Ok(());
                 }
-                write_record(&mut fb.file, &fb.mac_key, fp, RecordKind::Count(new_count))?;
+                write_record(
+                    &fb.path,
+                    &mut fb.file,
+                    &fb.mac_key,
+                    fp,
+                    RecordKind::Count(new_count),
+                )?;
                 entry.persisted = new_count;
                 Ok(())
             }
@@ -426,7 +459,13 @@ impl PersistentGcmCounter {
                     // our own append anyway).
                     return Ok(());
                 }
-                write_record(&mut fb.file, &fb.mac_key, fp, RecordKind::Poisoned)?;
+                write_record(
+                    &fb.path,
+                    &mut fb.file,
+                    &fb.mac_key,
+                    fp,
+                    RecordKind::Poisoned,
+                )?;
                 let entry = fb.known.entry(*fp).or_default();
                 entry.poisoned = true;
                 entry.persisted = AES_GCM_NONCE_LIMIT;
@@ -601,6 +640,7 @@ fn warn_journal_size_once(size_bytes: u64, record_estimate: Option<usize>) {
 }
 
 fn write_record(
+    path: &Path,
     file: &mut File,
     mac_key: &[u8; 32],
     fp: &[u8; 32],
@@ -632,18 +672,36 @@ fn write_record(
     let tag = mac.finalize().into_bytes();
     let footer = format!("#MAC {}\n", hex_bytes(&tag));
 
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| HsmError::GeneralError)?;
-    file.set_len(0).map_err(|_| HsmError::GeneralError)?;
-    file.write_all(JOURNAL_VERSION_MARKER)
-        .map_err(|_| HsmError::GeneralError)?;
-    file.write_all(&new_body)
-        .map_err(|_| HsmError::GeneralError)?;
-    file.write_all(footer.as_bytes())
-        .map_err(|_| HsmError::GeneralError)?;
-    file.sync_all().map_err(|_| HsmError::GeneralError)?;
-    file.seek(SeekFrom::End(0))
-        .map_err(|_| HsmError::GeneralError)?;
+    // Crash-safe replace: write a sibling temp file, fsync it, rename it over
+    // the journal, fsync the directory. A crash at any point leaves either
+    // the old or the new journal, never a truncated one. The temp name is
+    // fixed because the caller holds the exclusive journal lock.
+    let mut tmp_path = path.as_os_str().to_owned();
+    tmp_path.push(".tmp");
+    let io_err = |e: std::io::Error| {
+        tracing::error!(error=%e, path=%path.display(), "GCM journal rewrite failed");
+        HsmError::GeneralError
+    };
+    let mut tmp = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .map_err(io_err)?;
+    tmp.write_all(JOURNAL_VERSION_MARKER).map_err(io_err)?;
+    tmp.write_all(&new_body).map_err(io_err)?;
+    tmp.write_all(footer.as_bytes()).map_err(io_err)?;
+    tmp.sync_all().map_err(io_err)?;
+    std::fs::rename(&tmp_path, path).map_err(io_err)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)?;
+    }
+    // On Windows, MoveFileExW (std::fs::rename) commits the directory entry
+    // itself; there is no stable API to fsync a directory handle.
+    *file = tmp;
+    file.seek(SeekFrom::End(0)).map_err(io_err)?;
 
     // Soft-cap warning: until compaction lands (see TODO above), the file
     // grows monotonically. Estimate record count from the body length using
@@ -742,10 +800,11 @@ fn load_and_verify(
     let (body, footer_tag) = match split_footer(body_slice) {
         Some(x) => x,
         None => {
-            tracing::warn!("AES-GCM counter file has no integrity footer; treating as cold start");
+            // Writers never leave a non-empty journal without a footer, so
+            // this is a torn or tampered file: fail closed, never cold-start.
+            tracing::error!("AES-GCM counter file has no integrity footer; integrity failure");
             let known = parse_and_check(body_slice)?;
-            let valid_len = all.len() as u64;
-            return Ok((known, false, valid_len));
+            return Ok((known, true, 0));
         }
     };
 
@@ -1280,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_integrity_footer_cold_start_warning() {
+    fn missing_integrity_footer_fails_closed() {
         let tf = NamedTempFile::new().unwrap();
         let path = tf.path().to_path_buf();
         // Write a legal-looking body with no MAC footer.
@@ -1290,18 +1349,54 @@ mod tests {
         )
         .unwrap();
         let c = PersistentGcmCounter::file_backed(&path).unwrap();
-        let fp = [0u8; 32];
-        let mut fp = fp;
+        let mut fp = [0u8; 32];
         fp[31] = 1;
-        let (persisted, poisoned) = c.persisted_state(&fp);
-        // Parsed, not poisoned (cold start tolerance).
-        assert_eq!(persisted, 42);
-        assert!(!poisoned);
-        // And the next write installs a footer.
+        // A non-empty journal without a footer is torn or tampered, not a
+        // cold start: known keys are poisoned and no key may advance.
+        assert!(c.persisted_state(&fp).1, "known key must be poisoned");
+        assert!(c.record_advance(&fp_of(b"new-key"), 1).is_err());
+    }
+
+    /// A journal torn mid-body (crash during a rewrite) must not reload as
+    /// an empty cold-start journal that hands out counters from zero again.
+    #[test]
+    fn torn_journal_does_not_restart_counter() {
+        let tf = NamedTempFile::new().unwrap();
+        let path = tf.path().to_path_buf();
+        drop(tf);
+
+        let fp = fp_of(b"torn");
+        let c = PersistentGcmCounter::file_backed(&path).unwrap();
         c.record_advance(&fp, 5000).unwrap();
         drop(c);
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.windows(5).any(|w| w == b"#MAC "));
+
+        // Tear the file a few bytes into the first record, losing the footer.
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len((JOURNAL_VERSION_MARKER.len() + 10) as u64)
+            .unwrap();
+        drop(f);
+
+        let c2 = PersistentGcmCounter::file_backed(&path).unwrap();
+        assert!(
+            c2.record_advance(&fp, 1).is_err(),
+            "torn journal must not hand out a fresh counter"
+        );
+    }
+
+    /// The exclusive lock must survive a journal rewrite (which replaces the
+    /// journal file via rename).
+    #[test]
+    fn lock_survives_journal_rewrite() {
+        let tf = NamedTempFile::new().unwrap();
+        let path = tf.path().to_path_buf();
+        drop(tf);
+
+        let first = PersistentGcmCounter::file_backed(&path).unwrap();
+        first.record_advance(&fp_of(b"lock"), 1).unwrap();
+        assert!(matches!(
+            PersistentGcmCounter::file_backed(&path),
+            Err(HsmError::AlreadyInitialized)
+        ));
     }
 
     // ====================================================================

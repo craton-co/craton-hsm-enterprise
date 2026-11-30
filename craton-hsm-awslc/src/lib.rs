@@ -13,12 +13,11 @@
 //! hashing, key wrap, ECDH) are performed by aws-lc-rs and are within the FIPS 140-3
 //! validated module boundary.
 //!
-//! **Exception — prehashed signing:** aws-lc-rs does not expose prehashed signing APIs.
-//! The 8 prehashed methods (`*_sign_prehashed`, `*_verify_prehashed`) use RustCrypto
-//! crates (`rsa`, `p256`, `p384`) for the final sign/verify math. The hash computation
-//! itself is still done by aws-lc-rs (FIPS-validated), but the signature math is **NOT**
-//! covered by the FIPS validation. When `fips_mode` is true, prehashed operations are
-//! rejected.
+//! **Prehashed (multi-part) signing:** signing and ECDSA verification of a
+//! precomputed digest run in AWS-LC through its raw-digest APIs. Prehashed RSA
+//! verification uses the RustCrypto `rsa` crate (public key only) and is
+//! refused, together with prehashed RSA signing, when `fips_mode` is true.
+//! P-521 prehashed runs in core's RustCrypto code and is refused in FIPS mode.
 //!
 //! # AES-GCM Nonce Policy
 //!
@@ -81,13 +80,11 @@ use aws_lc_rs::{
     signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair},
 };
 
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use dashmap::DashMap;
-use lru::LruCache;
 use parking_lot::Mutex as PlMutex;
 use zeroize::Zeroizing;
 
@@ -117,10 +114,6 @@ const MIN_RSA_MODULUS_BYTES: usize = 256;
 /// Maximum RSA modulus size, in bits, accepted by the prehashed verify paths.
 /// Used as a DoS guard when constructing `rsa::RsaPublicKey`.
 const MAX_RSA_MODULUS_BITS: usize = 16384;
-
-/// Maximum number of cached parsed RSA private keys for the prehashed signing
-/// fast-path. Bounded to avoid unbounded heap growth.
-const RSA_KEY_CACHE_MAX: usize = 64;
 
 /// Throttle thresholds for the GCM nonce-budget warning logger (% of limit).
 /// Each threshold fires at most once per key.
@@ -459,7 +452,6 @@ pub fn evict_gcm_counters(max_entries: usize) {
     }
 }
 
-// ============================================================================
 // Cached parsed RSA private keys (for prehashed RustCrypto path)
 // ============================================================================
 
@@ -510,6 +502,7 @@ fn rsa_priv_from_pkcs8_cached(der: &[u8]) -> HsmResult<std::sync::Arc<rsa::RsaPr
     Ok(arc)
 }
 
+=======
 /// Minimum RSA public exponent accepted on the prehashed verify path.
 /// NIST SP 800-56B Rev 3 requires e ≥ 2^16 + 1 for signature verification.
 const MIN_RSA_PUBLIC_EXPONENT: u64 = 65537;
@@ -741,9 +734,10 @@ impl AwsLcBackend {
     }
 
     /// Mark this backend as having passed the FIPS power-on self-test
-    /// (POST). Intended to be called only by `craton-hsm-certified`'s
-    /// `run_fips_post_for_backend` helper after every KAT in the certified
-    /// suite has succeeded against this backend instance.
+    /// (POST) without running it. Prefer [`Self::run_fips_post`]: an
+    /// external KAT runner (e.g. `craton-hsm-certified`'s
+    /// `run_fips_post_for_backend`) goes through the gated
+    /// `rsa_pkcs1v15_sign` and therefore fails on a fresh FIPS backend.
     ///
     /// Once flipped, the flag is **not** reset by any normal operation.
     /// Drop the backend and reconstruct to require a fresh POST.
@@ -769,6 +763,62 @@ impl AwsLcBackend {
             ));
         }
         Ok(())
+    }
+
+    /// Run this backend's power-on self-test and, only if every check
+    /// passes, latch the POST flag. The checks run on the internal ungated
+    /// paths, so a FIPS backend can complete its own POST (an external KAT
+    /// runner that calls the gated `rsa_pkcs1v15_sign` cannot). On any
+    /// failure the flag stays clear and the gate keeps refusing.
+    pub fn run_fips_post(&self) -> HsmResult<()> {
+        // FIPS 180-4 example: SHA-256("abc").
+        const ABC_SHA256: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        const MSG: &[u8] = b"craton-hsm-awslc POST";
+        let fail = || HsmError::ConfigError("FIPS POST failed".to_string());
+
+        if self.compute_digest(CKM_SHA256, b"abc")? != ABC_SHA256 {
+            return Err(fail());
+        }
+        // RSA PKCS#1 v1.5 is the gated service: sign on the ungated path,
+        // verify, and make sure a different message is rejected.
+        let (sk, n, e) = self.generate_rsa_key_pair(2048, true)?;
+        let sig = self.rsa_pkcs1v15_sign_ungated(sk.as_bytes(), MSG, Some(HashAlg::Sha256))?;
+        let ok = self.rsa_pkcs1v15_verify(&n, &e, MSG, &sig, Some(HashAlg::Sha256))?;
+        let forged = self.rsa_pkcs1v15_verify(&n, &e, b"tampered", &sig, Some(HashAlg::Sha256))?;
+        if !ok || forged {
+            return Err(fail());
+        }
+        self.mark_fips_post_passed();
+        Ok(())
+    }
+
+    /// RSA PKCS#1 v1.5 sign without the POST gate. Only the gated trait
+    /// method and [`Self::run_fips_post`] may call this.
+    fn rsa_pkcs1v15_sign_ungated(
+        &self,
+        private_key_der: &[u8],
+        data: &[u8],
+        hash_alg: Option<HashAlg>,
+    ) -> HsmResult<Vec<u8>> {
+        let key_pair = awslc_rsa::KeyPair::from_pkcs8(private_key_der)
+            .map_err(|e| awslc_keyhandle_invalid("rsa_pkcs1v15_sign", e))?;
+
+        let alg: &dyn signature::RsaEncoding = match hash_alg {
+            Some(HashAlg::Sha256) => &signature::RSA_PKCS1_SHA256,
+            Some(HashAlg::Sha384) => &signature::RSA_PKCS1_SHA384,
+            Some(HashAlg::Sha512) => &signature::RSA_PKCS1_SHA512,
+            None => return Err(HsmError::MechanismInvalid),
+        };
+
+        let mut sig = vec![0u8; key_pair.public_modulus_len()];
+        key_pair
+            .sign(alg, &self.rng, data, &mut sig)
+            .map_err(|e| awslc_data_invalid("rsa_pkcs1v15_sign", e))?;
+        Ok(sig)
     }
 
     /// Returns true if the operation should be treated as FIPS-restricted
@@ -823,21 +873,7 @@ impl CryptoBackend for AwsLcBackend {
         // passed against this backend. Other entry points must add the same
         // gate during deployment review (audit finding W3).
         self.enforce_fips_post_gate()?;
-        let key_pair = awslc_rsa::KeyPair::from_pkcs8(private_key_der)
-            .map_err(|e| awslc_keyhandle_invalid("rsa_pkcs1v15_sign", e))?;
-
-        let alg: &dyn signature::RsaEncoding = match hash_alg {
-            Some(HashAlg::Sha256) => &signature::RSA_PKCS1_SHA256,
-            Some(HashAlg::Sha384) => &signature::RSA_PKCS1_SHA384,
-            Some(HashAlg::Sha512) => &signature::RSA_PKCS1_SHA512,
-            None => return Err(HsmError::MechanismInvalid),
-        };
-
-        let mut sig = vec![0u8; key_pair.public_modulus_len()];
-        key_pair
-            .sign(alg, &self.rng, data, &mut sig)
-            .map_err(|e| awslc_data_invalid("rsa_pkcs1v15_sign", e))?;
-        Ok(sig)
+        self.rsa_pkcs1v15_sign_ungated(private_key_der, data, hash_alg)
     }
 
     fn rsa_pkcs1v15_verify(
@@ -999,25 +1035,12 @@ impl CryptoBackend for AwsLcBackend {
     // ========================================================================
     // Prehashed signing
     //
-    // FIPS BOUNDARY WARNING
-    // =====================
-    // aws-lc-rs does not expose prehashed signing APIs. The 8 methods below
-    // use RustCrypto crates (rsa, p256, p384) for the final sign/verify math.
-    //
-    // - The hash digest passed in was computed by aws-lc-rs (FIPS-validated).
-    // - The signature/verification math below is NOT FIPS-validated.
-    //
-    // When operating in FIPS approved mode, callers must NOT use these methods.
-    // The core library enforces this via the approved_services policy and we
-    // also reject locally when `fips_mode` is true.
-    //
-    // GUARDRAIL: `AwsLcBackend::default()` (and `AwsLcBackend::new()`) return
-    // a **non-FIPS** backend, so the `self.fips_mode` check below is `false`
-    // and these prehashed RustCrypto paths *are* reachable. FIPS-only callers
-    // MUST construct the backend through `AwsLcBackend::new_fips()` (or
-    // `try_install_persistent_gcm_counter` + `new_fips()`), which sets
-    // `fips_mode = true` and causes every method here to return
-    // `MechanismInvalid`. Do not assume `Default::default()` is FIPS-safe.
+    // Signing and ECDSA verification run in AWS-LC through its raw-digest
+    // entry points (`sign_digest` / `verify_digest`). Core 0.11.5 routes every
+    // PKCS#11 ECDSA C_Sign/C_Verify through the ECDSA methods here, so they
+    // are available in FIPS mode. RSA prehashed verification still uses the
+    // RustCrypto `rsa` crate (public-key only, no Marvin exposure), so the
+    // RSA methods stay refused when `fips_mode` is true.
     // ========================================================================
 
     fn rsa_pkcs1v15_sign_prehashed(
@@ -1029,17 +1052,12 @@ impl CryptoBackend for AwsLcBackend {
         if self.fips_mode {
             return Err(HsmError::MechanismInvalid);
         }
-        use rsa::Pkcs1v15Sign;
-
-        let private_key = rsa_priv_from_pkcs8_cached(private_key_der)?;
-        let scheme = match hash_alg {
-            HashAlg::Sha256 => Pkcs1v15Sign::new::<sha2::Sha256>(),
-            HashAlg::Sha384 => Pkcs1v15Sign::new::<sha2::Sha384>(),
-            HashAlg::Sha512 => Pkcs1v15Sign::new::<sha2::Sha512>(),
+        let encoding: &'static dyn signature::RsaEncoding = match hash_alg {
+            HashAlg::Sha256 => &signature::RSA_PKCS1_SHA256,
+            HashAlg::Sha384 => &signature::RSA_PKCS1_SHA384,
+            HashAlg::Sha512 => &signature::RSA_PKCS1_SHA512,
         };
-        private_key
-            .sign(scheme, digest)
-            .map_err(|_| HsmError::DataInvalid)
+        rsa_sign_digest(private_key_der, digest, hash_alg, encoding)
     }
 
     fn rsa_pkcs1v15_verify_prehashed(
@@ -1073,34 +1091,14 @@ impl CryptoBackend for AwsLcBackend {
         if self.fips_mode {
             return Err(HsmError::MechanismInvalid);
         }
-        use rsa::pss::SigningKey;
-        use rsa::signature::hazmat::RandomizedPrehashSigner;
-        use rsa::signature::SignatureEncoding;
-
-        // `SigningKey::<H>::new` consumes the `RsaPrivateKey` by value, so a
-        // clone out of the cached Arc is unavoidable. The big cost
-        // (PKCS#8 parse → bignum reconstruction) is amortised by the cache;
-        // the per-call clone is a bignum deep-copy, much cheaper than the
-        // parse. A SigningKey-per-hash sub-cache could eliminate this
-        // clone but trebles the cache footprint per key (one entry per
-        // hash variant) and complicates eviction, so we accept the
-        // minimised clone here.
-        let private_key = (*rsa_priv_from_pkcs8_cached(private_key_der)?).clone();
-
-        let mut rng = rand::rngs::OsRng;
-        let sig_bytes = match hash_alg {
-            HashAlg::Sha256 => SigningKey::<sha2::Sha256>::new(private_key)
-                .sign_prehash_with_rng(&mut rng, digest)
-                .map(|s| s.to_vec()),
-            HashAlg::Sha384 => SigningKey::<sha2::Sha384>::new(private_key)
-                .sign_prehash_with_rng(&mut rng, digest)
-                .map(|s| s.to_vec()),
-            HashAlg::Sha512 => SigningKey::<sha2::Sha512>::new(private_key)
-                .sign_prehash_with_rng(&mut rng, digest)
-                .map(|s| s.to_vec()),
-        }
-        .map_err(|_| HsmError::DataInvalid)?;
-        Ok(sig_bytes)
+        // AWS-LC uses salt length == digest length, as the RustCrypto
+        // `pss::SigningKey` this replaces did.
+        let encoding: &'static dyn signature::RsaEncoding = match hash_alg {
+            HashAlg::Sha256 => &signature::RSA_PSS_SHA256,
+            HashAlg::Sha384 => &signature::RSA_PSS_SHA384,
+            HashAlg::Sha512 => &signature::RSA_PSS_SHA512,
+        };
+        rsa_sign_digest(private_key_der, digest, hash_alg, encoding)
     }
 
     fn rsa_pss_verify_prehashed(
@@ -1139,18 +1137,13 @@ impl CryptoBackend for AwsLcBackend {
         private_key_bytes: &[u8],
         digest: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        if self.fips_mode {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        use p256::ecdsa::SigningKey;
-
-        let signing_key =
-            SigningKey::from_slice(private_key_bytes).map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature: p256::ecdsa::Signature = signing_key
-            .sign_prehash(digest)
-            .map_err(|_| HsmError::DataInvalid)?;
-        Ok(signature.to_der().to_bytes().to_vec())
+        ecdsa_sign_digest(
+            private_key_bytes,
+            digest,
+            &agreement::ECDH_P256,
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &digest::SHA256,
+        )
     }
 
     fn ecdsa_p256_verify_prehashed(
@@ -1159,17 +1152,13 @@ impl CryptoBackend for AwsLcBackend {
         digest: &[u8],
         signature_der: &[u8],
     ) -> HsmResult<bool> {
-        if self.fips_mode {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p256::ecdsa::signature::hazmat::PrehashVerifier;
-        use p256::ecdsa::VerifyingKey;
-
-        let verifying_key = VerifyingKey::from_sec1_bytes(public_key_sec1)
-            .map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature = p256::ecdsa::Signature::from_der(signature_der)
-            .map_err(|_| HsmError::SignatureInvalid)?;
-        Ok(verifying_key.verify_prehash(digest, &signature).is_ok())
+        ecdsa_verify_digest(
+            public_key_sec1,
+            digest,
+            signature,
+            &signature::ECDSA_P256_SHA256_FIXED,
+            &digest::SHA256,
+        )
     }
 
     fn ecdsa_p384_sign_prehashed(
@@ -1177,18 +1166,13 @@ impl CryptoBackend for AwsLcBackend {
         private_key_bytes: &[u8],
         digest: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        if self.fips_mode {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p384::ecdsa::signature::hazmat::PrehashSigner;
-        use p384::ecdsa::SigningKey;
-
-        let signing_key =
-            SigningKey::from_slice(private_key_bytes).map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature: p384::ecdsa::Signature = signing_key
-            .sign_prehash(digest)
-            .map_err(|_| HsmError::DataInvalid)?;
-        Ok(signature.to_der().to_bytes().to_vec())
+        ecdsa_sign_digest(
+            private_key_bytes,
+            digest,
+            &agreement::ECDH_P384,
+            &signature::ECDSA_P384_SHA384_FIXED_SIGNING,
+            &digest::SHA384,
+        )
     }
 
     fn ecdsa_p384_verify_prehashed(
@@ -1197,17 +1181,13 @@ impl CryptoBackend for AwsLcBackend {
         digest: &[u8],
         signature_der: &[u8],
     ) -> HsmResult<bool> {
-        if self.fips_mode {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p384::ecdsa::signature::hazmat::PrehashVerifier;
-        use p384::ecdsa::VerifyingKey;
-
-        let verifying_key = VerifyingKey::from_sec1_bytes(public_key_sec1)
-            .map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature = p384::ecdsa::Signature::from_der(signature_der)
-            .map_err(|_| HsmError::SignatureInvalid)?;
-        Ok(verifying_key.verify_prehash(digest, &signature).is_ok())
+        ecdsa_verify_digest(
+            public_key_sec1,
+            digest,
+            signature,
+            &signature::ECDSA_P384_SHA384_FIXED,
+            &digest::SHA384,
+        )
     }
 
     // ========================================================================
@@ -1858,6 +1838,80 @@ fn derive_ec_public_key(
     Ok(public_key.as_ref().to_vec())
 }
 
+/// Sign an already-computed digest with AWS-LC. `from_pkcs8` refuses RSA
+/// keys outside 2048..=8192 bits, the same floor as the one-shot path.
+fn rsa_sign_digest(
+    private_key_der: &[u8],
+    digest: &[u8],
+    hash_alg: HashAlg,
+    encoding: &'static dyn signature::RsaEncoding,
+) -> HsmResult<Vec<u8>> {
+    let key_pair = awslc_rsa::KeyPair::from_pkcs8(private_key_der)
+        .map_err(|e| awslc_keyhandle_invalid("rsa_sign_prehashed", e))?;
+    let md = match hash_alg {
+        HashAlg::Sha256 => &digest::SHA256,
+        HashAlg::Sha384 => &digest::SHA384,
+        HashAlg::Sha512 => &digest::SHA512,
+    };
+    let digest =
+        digest::Digest::import_less_safe(digest, md).map_err(|_| HsmError::DataLenRange)?;
+    let mut sig = vec![0u8; key_pair.public_modulus_len()];
+    key_pair
+        .sign_digest(encoding, &digest, &mut sig)
+        .map_err(|e| awslc_data_invalid("rsa_sign_prehashed", e))?;
+    Ok(sig)
+}
+
+/// Turn a caller digest of any hash into the curve-sized value ECDSA signs.
+/// ECDSA uses the leftmost order-size bits of the hash (FIPS 186-5 6.4.1);
+/// P-256/P-384 orders are byte-aligned, so truncating a longer digest or
+/// left-padding a shorter one with zeros gives the same integer. Digests
+/// under half the field size are refused, as RustCrypto `ecdsa` did.
+fn ecdsa_field_digest(digest: &[u8], md: &'static digest::Algorithm) -> HsmResult<digest::Digest> {
+    let n = md.output_len();
+    if digest.len() < n / 2 {
+        return Err(HsmError::DataLenRange);
+    }
+    let take = digest.len().min(n);
+    let mut buf = [0u8; 48];
+    buf[n - take..n].copy_from_slice(&digest[..take]);
+    digest::Digest::import_less_safe(&buf[..n], md).map_err(|_| HsmError::DataLenRange)
+}
+
+/// ECDSA sign of a precomputed digest in AWS-LC; raw r || s output.
+fn ecdsa_sign_digest(
+    private_key_bytes: &[u8],
+    digest: &[u8],
+    curve: &'static agreement::Algorithm,
+    alg: &'static signature::EcdsaSigningAlgorithm,
+    md: &'static digest::Algorithm,
+) -> HsmResult<Vec<u8>> {
+    if private_key_bytes.len() != md.output_len() {
+        return Err(HsmError::KeyHandleInvalid);
+    }
+    let pub_key = derive_ec_public_key(private_key_bytes, curve)?;
+    let key_pair = EcdsaKeyPair::from_private_key_and_public_key(alg, private_key_bytes, &pub_key)
+        .map_err(|e| awslc_keyhandle_invalid("ecdsa_sign_prehashed", e))?;
+    let sig = key_pair
+        .sign_digest(&ecdsa_field_digest(digest, md)?)
+        .map_err(|e| awslc_data_invalid("ecdsa_sign_prehashed", e))?;
+    Ok(sig.as_ref().to_vec())
+}
+
+/// ECDSA verify of a raw r || s signature over a precomputed digest.
+fn ecdsa_verify_digest(
+    public_key_sec1: &[u8],
+    digest: &[u8],
+    signature: &[u8],
+    alg: &'static signature::EcdsaVerificationAlgorithm,
+    md: &'static digest::Algorithm,
+) -> HsmResult<bool> {
+    let digest = ecdsa_field_digest(digest, md)?;
+    Ok(signature::UnparsedPublicKey::new(alg, public_key_sec1)
+        .verify_digest(&digest, signature)
+        .is_ok())
+}
+
 /// Map PKCS#11 mechanism to aws-lc-rs digest algorithm.
 fn mechanism_to_digest_alg(mechanism: CK_MECHANISM_TYPE) -> HsmResult<&'static digest::Algorithm> {
     match mechanism {
@@ -1946,16 +2000,7 @@ impl AwsLcBackend {
         if self.effective_fips(op_fips) {
             return Err(HsmError::MechanismInvalid);
         }
-        use rsa::Pkcs1v15Sign;
-        let private_key = rsa_priv_from_pkcs8_cached(private_key_der)?;
-        let scheme = match hash_alg {
-            HashAlg::Sha256 => Pkcs1v15Sign::new::<sha2::Sha256>(),
-            HashAlg::Sha384 => Pkcs1v15Sign::new::<sha2::Sha384>(),
-            HashAlg::Sha512 => Pkcs1v15Sign::new::<sha2::Sha512>(),
-        };
-        private_key
-            .sign(scheme, digest)
-            .map_err(|_| HsmError::DataInvalid)
+        self.rsa_pkcs1v15_sign_prehashed(private_key_der, digest, hash_alg)
     }
 
     /// FIPS-aware variant of [`Self::rsa_pkcs1v15_verify_prehashed`].
@@ -1971,14 +2016,13 @@ impl AwsLcBackend {
         if self.effective_fips(op_fips) {
             return Err(HsmError::MechanismInvalid);
         }
-        use rsa::Pkcs1v15Sign;
-        let public_key = build_validated_rsa_pubkey(modulus, public_exponent)?;
-        let scheme = match hash_alg {
-            HashAlg::Sha256 => Pkcs1v15Sign::new::<sha2::Sha256>(),
-            HashAlg::Sha384 => Pkcs1v15Sign::new::<sha2::Sha384>(),
-            HashAlg::Sha512 => Pkcs1v15Sign::new::<sha2::Sha512>(),
-        };
-        Ok(public_key.verify(scheme, digest, signature_bytes).is_ok())
+        self.rsa_pkcs1v15_verify_prehashed(
+            modulus,
+            public_exponent,
+            digest,
+            signature_bytes,
+            hash_alg,
+        )
     }
 
     /// FIPS-aware variant of [`Self::rsa_pss_sign_prehashed`].
@@ -1992,24 +2036,7 @@ impl AwsLcBackend {
         if self.effective_fips(op_fips) {
             return Err(HsmError::MechanismInvalid);
         }
-        use rsa::pss::SigningKey;
-        use rsa::signature::hazmat::RandomizedPrehashSigner;
-        use rsa::signature::SignatureEncoding;
-        let private_key = (*rsa_priv_from_pkcs8_cached(private_key_der)?).clone();
-        let mut rng = rand::rngs::OsRng;
-        let sig_bytes = match hash_alg {
-            HashAlg::Sha256 => SigningKey::<sha2::Sha256>::new(private_key)
-                .sign_prehash_with_rng(&mut rng, digest)
-                .map(|s| s.to_vec()),
-            HashAlg::Sha384 => SigningKey::<sha2::Sha384>::new(private_key)
-                .sign_prehash_with_rng(&mut rng, digest)
-                .map(|s| s.to_vec()),
-            HashAlg::Sha512 => SigningKey::<sha2::Sha512>::new(private_key)
-                .sign_prehash_with_rng(&mut rng, digest)
-                .map(|s| s.to_vec()),
-        }
-        .map_err(|_| HsmError::DataInvalid)?;
-        Ok(sig_bytes)
+        self.rsa_pss_sign_prehashed(private_key_der, digest, hash_alg)
     }
 
     /// FIPS-aware variant of [`Self::rsa_pss_verify_prehashed`].
@@ -2025,102 +2052,50 @@ impl AwsLcBackend {
         if self.effective_fips(op_fips) {
             return Err(HsmError::MechanismInvalid);
         }
-        use rsa::pss::VerifyingKey;
-        use rsa::signature::hazmat::PrehashVerifier;
-        let public_key = build_validated_rsa_pubkey(modulus, public_exponent)?;
-        let sig = rsa::pss::Signature::try_from(signature_bytes)
-            .map_err(|_| HsmError::SignatureInvalid)?;
-        Ok(match hash_alg {
-            HashAlg::Sha256 => VerifyingKey::<sha2::Sha256>::new(public_key)
-                .verify_prehash(digest, &sig)
-                .is_ok(),
-            HashAlg::Sha384 => VerifyingKey::<sha2::Sha384>::new(public_key)
-                .verify_prehash(digest, &sig)
-                .is_ok(),
-            HashAlg::Sha512 => VerifyingKey::<sha2::Sha512>::new(public_key)
-                .verify_prehash(digest, &sig)
-                .is_ok(),
-        })
+        self.rsa_pss_verify_prehashed(modulus, public_exponent, digest, signature_bytes, hash_alg)
     }
 
-    /// FIPS-aware variant of [`Self::ecdsa_p256_sign_prehashed`].
+    /// Same as [`Self::ecdsa_p256_sign_prehashed`]: ECDSA prehashed runs in
+    /// AWS-LC and is allowed in FIPS mode, so `op_fips` changes nothing.
     pub fn ecdsa_p256_sign_prehashed_with_fips(
         &self,
-        op_fips: bool,
+        _op_fips: bool,
         private_key_bytes: &[u8],
         digest: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        if self.effective_fips(op_fips) {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        use p256::ecdsa::SigningKey;
-        let signing_key =
-            SigningKey::from_slice(private_key_bytes).map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature: p256::ecdsa::Signature = signing_key
-            .sign_prehash(digest)
-            .map_err(|_| HsmError::DataInvalid)?;
-        Ok(signature.to_der().to_bytes().to_vec())
+        self.ecdsa_p256_sign_prehashed(private_key_bytes, digest)
     }
 
-    /// FIPS-aware variant of [`Self::ecdsa_p256_verify_prehashed`].
+    /// Same as [`Self::ecdsa_p256_verify_prehashed`]; `op_fips` changes nothing.
     pub fn ecdsa_p256_verify_prehashed_with_fips(
         &self,
-        op_fips: bool,
+        _op_fips: bool,
         public_key_sec1: &[u8],
         digest: &[u8],
         signature_der: &[u8],
     ) -> HsmResult<bool> {
-        if self.effective_fips(op_fips) {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p256::ecdsa::signature::hazmat::PrehashVerifier;
-        use p256::ecdsa::VerifyingKey;
-        let verifying_key = VerifyingKey::from_sec1_bytes(public_key_sec1)
-            .map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature = p256::ecdsa::Signature::from_der(signature_der)
-            .map_err(|_| HsmError::SignatureInvalid)?;
-        Ok(verifying_key.verify_prehash(digest, &signature).is_ok())
+        self.ecdsa_p256_verify_prehashed(public_key_sec1, digest, signature_der)
     }
 
-    /// FIPS-aware variant of [`Self::ecdsa_p384_sign_prehashed`].
+    /// Same as [`Self::ecdsa_p384_sign_prehashed`]; `op_fips` changes nothing.
     pub fn ecdsa_p384_sign_prehashed_with_fips(
         &self,
-        op_fips: bool,
+        _op_fips: bool,
         private_key_bytes: &[u8],
         digest: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        if self.effective_fips(op_fips) {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p384::ecdsa::signature::hazmat::PrehashSigner;
-        use p384::ecdsa::SigningKey;
-        let signing_key =
-            SigningKey::from_slice(private_key_bytes).map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature: p384::ecdsa::Signature = signing_key
-            .sign_prehash(digest)
-            .map_err(|_| HsmError::DataInvalid)?;
-        Ok(signature.to_der().to_bytes().to_vec())
+        self.ecdsa_p384_sign_prehashed(private_key_bytes, digest)
     }
 
-    /// FIPS-aware variant of [`Self::ecdsa_p384_verify_prehashed`].
+    /// Same as [`Self::ecdsa_p384_verify_prehashed`]; `op_fips` changes nothing.
     pub fn ecdsa_p384_verify_prehashed_with_fips(
         &self,
-        op_fips: bool,
+        _op_fips: bool,
         public_key_sec1: &[u8],
         digest: &[u8],
         signature_der: &[u8],
     ) -> HsmResult<bool> {
-        if self.effective_fips(op_fips) {
-            return Err(HsmError::MechanismInvalid);
-        }
-        use p384::ecdsa::signature::hazmat::PrehashVerifier;
-        use p384::ecdsa::VerifyingKey;
-        let verifying_key = VerifyingKey::from_sec1_bytes(public_key_sec1)
-            .map_err(|_| HsmError::KeyHandleInvalid)?;
-        let signature = p384::ecdsa::Signature::from_der(signature_der)
-            .map_err(|_| HsmError::SignatureInvalid)?;
-        Ok(verifying_key.verify_prehash(digest, &signature).is_ok())
+        self.ecdsa_p384_verify_prehashed(public_key_sec1, digest, signature_der)
     }
 }
 
@@ -2516,5 +2491,22 @@ mod tests {
             .rsa_pkcs1v15_sign(&[0u8; 1], b"data", Some(HashAlg::Sha256))
             .expect_err("invalid key still errors");
         assert!(!matches!(err2, HsmError::ConfigError(_)));
+    }
+
+    /// A FIPS backend must be able to run its own POST and then serve the
+    /// gated RSA sign; without the POST the sign stays refused.
+    #[test]
+    fn run_fips_post_unblocks_rsa_sign_on_fips_backend() {
+        std::env::remove_var("CRATON_HSM_REQUIRE_FIPS");
+        let b = AwsLcBackend::new_fips().expect("non-strict path must construct");
+        let (sk, _, _) = b.generate_rsa_key_pair(2048, true).unwrap();
+        assert!(matches!(
+            b.rsa_pkcs1v15_sign(sk.as_bytes(), b"m", Some(HashAlg::Sha256)),
+            Err(HsmError::ConfigError(_))
+        ));
+        b.run_fips_post().expect("POST must pass");
+        assert!(b.fips_post_passed());
+        b.rsa_pkcs1v15_sign(sk.as_bytes(), b"m", Some(HashAlg::Sha256))
+            .expect("sign after POST");
     }
 }
