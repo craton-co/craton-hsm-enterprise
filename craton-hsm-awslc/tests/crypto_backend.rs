@@ -282,6 +282,97 @@ fn test_ecdsa_p384_prehashed() {
     assert!(valid);
 }
 
+/// Core 0.11.5 routes every PKCS#11 ECDSA C_Sign/C_Verify (CKM_ECDSA and
+/// CKM_ECDSA_SHA*) through the prehashed methods, so they must work on a
+/// FIPS backend and produce signatures the one-shot verifier accepts.
+#[test]
+fn test_fips_ecdsa_prehashed_sign_verify() {
+    let b = fips_backend();
+    let msg = b"ECDSA through PKCS#11 in FIPS mode";
+
+    let (sk, pk) = b.generate_ec_p256_key_pair().unwrap();
+    let d = b.compute_digest(CKM_SHA256, msg).unwrap();
+    let sig = b.ecdsa_p256_sign_prehashed(sk.as_bytes(), &d).unwrap();
+    assert!(b.ecdsa_p256_verify(&pk, msg, &sig).unwrap());
+    assert!(b.ecdsa_p256_verify_prehashed(&pk, &d, &sig).unwrap());
+    assert!(!b
+        .ecdsa_p256_verify_prehashed(&pk, &[0u8; 32], &sig)
+        .unwrap());
+
+    let (sk, pk) = b.generate_ec_p384_key_pair().unwrap();
+    let d = b.compute_digest(CKM_SHA384, msg).unwrap();
+    let sig = b.ecdsa_p384_sign_prehashed(sk.as_bytes(), &d).unwrap();
+    assert!(b.ecdsa_p384_verify(&pk, msg, &sig).unwrap());
+    assert!(b.ecdsa_p384_verify_prehashed(&pk, &d, &sig).unwrap());
+}
+
+/// CKM_ECDSA_SHA384 on a P-256 key and CKM_ECDSA_SHA256 on a P-384 key hand
+/// the backend a digest whose length differs from the curve size. Cross-check
+/// against core's RustCrypto verifier, which applies FIPS 186 bits2int.
+#[test]
+fn test_ecdsa_prehashed_mismatched_digest_length() {
+    use craton_hsm::crypto::rustcrypto_backend::RustCryptoBackend;
+    let b = fips_backend();
+    let msg = b"mixed curve and hash";
+
+    let (sk, pk) = b.generate_ec_p256_key_pair().unwrap();
+    let d = b.compute_digest(CKM_SHA384, msg).unwrap();
+    let sig = b.ecdsa_p256_sign_prehashed(sk.as_bytes(), &d).unwrap();
+    assert!(RustCryptoBackend
+        .ecdsa_p256_verify_prehashed(&pk, &d, &sig)
+        .unwrap());
+    assert!(b.ecdsa_p256_verify_prehashed(&pk, &d, &sig).unwrap());
+
+    let (sk, pk) = b.generate_ec_p384_key_pair().unwrap();
+    let d = b.compute_digest(CKM_SHA256, msg).unwrap();
+    let sig = b.ecdsa_p384_sign_prehashed(sk.as_bytes(), &d).unwrap();
+    assert!(RustCryptoBackend
+        .ecdsa_p384_verify_prehashed(&pk, &d, &sig)
+        .unwrap());
+    assert!(b.ecdsa_p384_verify_prehashed(&pk, &d, &sig).unwrap());
+}
+
+/// Multi-part RSA signing must enforce the same 2048-bit floor as the
+/// one-shot aws-lc path.
+#[test]
+fn test_rsa_sign_prehashed_refuses_1024_bit_key() {
+    use rsa::pkcs8::EncodePrivateKey;
+    let b = backend();
+    let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).unwrap();
+    let der = key.to_pkcs8_der().unwrap();
+    let d = b.compute_digest(CKM_SHA256, b"short key").unwrap();
+    assert!(b
+        .rsa_pkcs1v15_sign_prehashed(der.as_bytes(), &d, HashAlg::Sha256)
+        .is_err());
+    assert!(b
+        .rsa_pss_sign_prehashed(der.as_bytes(), &d, HashAlg::Sha256)
+        .is_err());
+}
+
+/// A multi-part (prehashed) RSA signature must verify with the one-shot
+/// verifier over the original message.
+#[test]
+fn test_rsa_prehashed_sign_verifies_with_one_shot_verify() {
+    let b = backend();
+    let (sk, n, e) = b.generate_rsa_key_pair(2048, false).unwrap();
+    let msg = b"multi-part RSA";
+    let d = b.compute_digest(CKM_SHA256, msg).unwrap();
+
+    let sig = b
+        .rsa_pkcs1v15_sign_prehashed(sk.as_bytes(), &d, HashAlg::Sha256)
+        .unwrap();
+    assert!(b
+        .rsa_pkcs1v15_verify(&n, &e, msg, &sig, Some(HashAlg::Sha256))
+        .unwrap());
+
+    let sig = b
+        .rsa_pss_sign_prehashed(sk.as_bytes(), &d, HashAlg::Sha256)
+        .unwrap();
+    assert!(b
+        .rsa_pss_verify(&n, &e, msg, &sig, HashAlg::Sha256)
+        .unwrap());
+}
+
 #[test]
 fn test_rsa_pkcs1v15_prehashed_sha384() {
     let b = backend();
