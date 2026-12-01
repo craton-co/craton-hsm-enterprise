@@ -17,18 +17,21 @@
 //! testing.
 
 use craton_hsm::crypto::awslc_backend::AwsLcBackend;
+use craton_hsm_certified::fsm::{default_fips_fsm, ModuleFsm, NoopZeroizeHook};
 use craton_hsm_certified::power_on_self_test::{run_fips_post_for_backend, PowerOnSelfTestLatch};
 
 #[test]
 fn mark_passed_invoked_when_kats_pass() {
     let latch = PowerOnSelfTestLatch::new();
     let mut backend = AwsLcBackend;
+    let fsm = ModuleFsm::new(default_fips_fsm());
     let mut marked = false;
 
-    let verdict = run_fips_post_for_backend(&latch, &mut backend, |_b| {
-        marked = true;
-    })
-    .expect("latch must not error");
+    let verdict =
+        run_fips_post_for_backend(&latch, &mut backend, &fsm, &mut NoopZeroizeHook, |_b| {
+            marked = true;
+        })
+        .expect("latch must not error");
 
     // AwsLcBackend's KAT suite is expected to pass — if it doesn't, the
     // contract still holds (mark_passed is invoked iff verdict is true), but
@@ -49,13 +52,14 @@ fn mark_passed_invoked_on_each_call_when_verdict_holds() {
     // the same latch).
     let latch = PowerOnSelfTestLatch::new();
     let mut backend = AwsLcBackend;
+    let fsm = ModuleFsm::new(default_fips_fsm());
     let mut count = 0;
 
-    let v1 = run_fips_post_for_backend(&latch, &mut backend, |_b| {
+    let v1 = run_fips_post_for_backend(&latch, &mut backend, &fsm, &mut NoopZeroizeHook, |_b| {
         count += 1;
     })
     .unwrap();
-    let v2 = run_fips_post_for_backend(&latch, &mut backend, |_b| {
+    let v2 = run_fips_post_for_backend(&latch, &mut backend, &fsm, &mut NoopZeroizeHook, |_b| {
         count += 1;
     })
     .unwrap();
@@ -103,7 +107,8 @@ fn helper_signature_accepts_closure_form() {
     where
         B: craton_hsm::crypto::backend::CryptoBackend,
     {
-        let _ = run_fips_post_for_backend(latch, b, |_| {});
+        let fsm = ModuleFsm::new(default_fips_fsm());
+        let _ = run_fips_post_for_backend(latch, b, &fsm, &mut NoopZeroizeHook, |_| {});
     }
     let _ = _wire::<AwsLcBackend>;
 }

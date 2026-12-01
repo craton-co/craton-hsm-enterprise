@@ -7,13 +7,20 @@
 //! test vectors and returns structured [`TestResult`] records suitable for
 //! CMVP evidence packaging.
 
+use crate::acvp::{
+    sec1_uncompressed, CAVP_AES256_GCM_CT, CAVP_AES256_GCM_IV, CAVP_AES256_GCM_KEY,
+    CAVP_AES256_GCM_PT, CAVP_AES256_GCM_TAG, CAVP_ECDSA_P256_MSG, CAVP_ECDSA_P256_QX,
+    CAVP_ECDSA_P256_QY, CAVP_ECDSA_P256_R, CAVP_ECDSA_P256_S, CAVP_ECDSA_P384_MSG,
+    CAVP_ECDSA_P384_QX, CAVP_ECDSA_P384_QY, CAVP_ECDSA_P384_R, CAVP_ECDSA_P384_S,
+};
 use crate::approved_mode::{
     check_mechanism_approved, default_fips_config, ApprovedModeConfig, ApprovedModeRejection,
 };
+use crate::approved_mode_wrapper::rsa_pkcs8_modulus;
 use crate::cmvp::{package_test_evidence, CmvpConfig, TestResult};
 use crate::error::CertResult;
 #[allow(unused_imports)]
-use crate::hex_util::{hex_encode, short_hex};
+use crate::hex_util::{hex_decode, hex_encode, short_hex};
 use aws_lc_rs::hmac as awslc_hmac;
 use craton_hsm::crypto::backend::CryptoBackend;
 use craton_hsm::crypto::sign::HashAlg;
@@ -91,6 +98,63 @@ const HMAC256_TC1_KEY: [u8; 20] = [0x0bu8; 20];
 const HMAC256_TC1_MSG: &[u8] = b"Hi There";
 const HMAC256_TC1_MAC: &str = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
 
+// Fixed RSA-2048 / SHA-256 PKCS#1 v1.5 signature KAT. The PKCS#8 key and the
+// expected signature over `RSA_KAT_MSG` were produced once with OpenSSL 3
+// (`openssl genpkey` + `openssl dgst -sha256 -sign`), an implementation
+// independent of the backend under test. PKCS#1 v1.5 is deterministic, so the
+// backend must reproduce these bytes exactly. Test-only key, not a CSP.
+pub(crate) const RSA_KAT_PKCS8_HEX: &str = concat!(
+    "308204bc020100300d06092a864886f70d0101010500048204a6308204a20201",
+    "000282010100b8b773fb2679b140e1c444c80bd2d2b6e95f9b91facab259a150",
+    "13f0e7409fcd369bf16623703ef5f471240b6bc04bb9bc6c0a6bbade40d30e38",
+    "bc490d69808df692272654b98399ae35d097abad1906a4e08eec6f32e036191c",
+    "18c0433026412a6dbc16fa10b2a874f08088e03992ced513693f278265128403",
+    "d04ccf629af0d5819473ed1117102d8988551719b4b1a15756a5ecc6400d4bd8",
+    "350dfa2c64c6259725be60f78470c4b87d23370172067f0cb2fe0d10a79cfc3b",
+    "546ad8912c9af09e6c838e55d39dd39bb7f4c9f14b6d2f4a6b30c7a6048eba01",
+    "aa7933e80050217b8f46f31911c050364d6ba2a37d9899dbb1f6c107185f29b7",
+    "231b863c00ed0203010001028201001931d49cfe0b7d34d75678f73c3d9e461a",
+    "a0d2cc5f83c43ddb75dbb271286c63863e50f7d87f97e6de578c4e0e7d6516c9",
+    "6f87205895b60bd395c380c7568b95517b6fe1978ed23764feac1bf3eba14d39",
+    "b1f36ca6622f18d1e5f62e4b3bc70bfe68874e2eff960eca1c7fbbabb1cea76d",
+    "82bf4940ef552fe857c8d2a13ad6dd2509cadb742cd7cd815044073aa0dd9090",
+    "25fbc162ad3ba09407d0391c27e59a3bed57011f01439b39aacb92b8c8e60c74",
+    "64429dc2ed536f6d0f5c55b39b67250552cbd5b651a4e472782ab14960bed772",
+    "19860837fda11de0c8f6f8552f4dbcacdae5ff028a17aed2eaa0b081493085cd",
+    "52a584498a03ecff6c8c6aad28784102818100ec9411cb262e595181bea10a93",
+    "54b8996fac92461b663488f12652e75a8e429e2bd5221570d0e5d678a90db280",
+    "47be4c6ec9c366dd25d3daa7012b9b2908e539094f42818f9f655dff0d4a6a03",
+    "07ffdb1ab18fea1a66d5c34f173a7be03b3f4bf9abfe4ea324d13c2d8cfb8247",
+    "78d9582820c93e9c2c799b49cd4f501b4cd35102818100c7e174e0890497b3ed",
+    "a3a15770c7872dff04b9392c0e45f1ef67547a68b7a84448b2aa7eb22a7f336b",
+    "6b3e5e1dfa6e115759bb61c2bea0a57ace9c406149f098725374916994dc3800",
+    "69bcbe4bb514b195a4ae34d5930137549c603381adc230e68e464fd853f4a7af",
+    "f379f91ba7aed9264133271de2dad1de6feae643a354dd02818077ca01b87b7c",
+    "bc7d28d4fd75fd63c894e896d8f9e6a5b9b41d66ea537ae6cd94895d4204d93a",
+    "ed25cbb2cddcb4579f63d435155be05e67072fc8c7eba8bb78558901390ba14d",
+    "746643ded6ef16d9d6137b50ad2e3c70158cef5f339dc5cc3a209e2b187978e2",
+    "0b900d0075d961972f7613db860acdc9374a09f48b54647e6201028180247eb7",
+    "d65f6e253cc700ff6e75bb18a57f509f791ee024493e4b0193b01708741f49ef",
+    "f35e18804d2529d9a35999e60ae8860bbe97ce328ac4578114082f75ec7fc359",
+    "1f4bc5d047b15b9d08a9ce104f34617325567196e14163a3f503927448757038",
+    "ca4f5754ee6123f57b545f537f768aa50a595c98538567adde092f8349028180",
+    "62b0ebe2245b33914070a4a478a95e8c0363364cf566888949c5b1605a985112",
+    "1332c87f27d921cb6caf51b5fad3f77a971a98ac8b9c443784a51f232ccbf0da",
+    "8d697c2e26c16007ecd17f472ef5479d92e5ba5bdeeca8b73ae7d52a7e041534",
+    "883b75c2f358456fadb98c11601e63541975dc15fb607f422c015123d3bca06c",
+);
+const RSA_KAT_MSG: &[u8] = b"FIPS 140-3 RSA PKCS1v15 KAT message";
+const RSA_KAT_SIG_HEX: &str = concat!(
+    "11a5480ee1a454774d9b1aa7565e1aa12b8f89c5848a428d0663551f917903b7",
+    "3d3527ec2f5af0455bf3832885acaf1ef47e2abfa14631affcfb01f382602835",
+    "bdec41db882d27bd273a748e29f0cd7470debb1e0636f00ce5e7cd49f16c76d9",
+    "2a2bac245ee0dd2aee9aebb669d5f4f478b910d91115ca81e4fd22012b5d4ff6",
+    "9a54acff2aa17d68540a45d2f5521f4f42d5c565c0c17d2236c0cc3641b9724c",
+    "35a06f61b881486d4cec521e4a3979706f2d1d18b5c9563161bc6d0fa5ff64f9",
+    "102f0224f3a9a3b9330d048919036c73652fe99b1ff9b68b3ca96ad241376915",
+    "5651bf3fabf1ff587b0f526c9da4ecad96026eb6f52a8eb54da1aeb580cac0fe",
+);
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -153,76 +217,52 @@ pub fn run_digest_kats(backend: &dyn CryptoBackend) -> Vec<TestResult> {
 }
 
 // ---------------------------------------------------------------------------
-// AES-GCM functional tests
+// KAT helpers
 // ---------------------------------------------------------------------------
 
-/// Run AES-GCM functional tests against the given backend.
-///
-/// Tests encrypt-then-decrypt with 256-bit keys to verify correctness, plus
-/// tamper detection and ciphertext expansion validation.
-pub fn run_symmetric_kats(backend: &dyn CryptoBackend) -> Vec<TestResult> {
-    let mut results = Vec::new();
-
-    let key = [0x42u8; 32];
-    let plaintext = b"FIPS 140-3 KAT plaintext for AES-GCM testing";
-
-    let test_name = "AES-256-GCM roundtrip";
-    match backend.aes_256_gcm_encrypt(&key, plaintext) {
-        Ok(ciphertext) => {
-            // Ciphertext expansion (>= 12-byte nonce + 16-byte tag overhead).
-            if ciphertext.len() <= plaintext.len() {
-                results.push(fail(
-                    "AES-256-GCM ciphertext expansion",
-                    format!(
-                        "ciphertext ({} bytes) not longer than plaintext ({} bytes)",
-                        ciphertext.len(),
-                        plaintext.len()
-                    ),
-                ));
-            } else {
-                results.push(pass(
-                    "AES-256-GCM ciphertext expansion",
-                    format!(
-                        "ciphertext has {} bytes overhead (nonce + tag)",
-                        ciphertext.len() - plaintext.len()
-                    ),
-                ));
-            }
-
-            // Roundtrip
-            match backend.aes_256_gcm_decrypt(&key, &ciphertext) {
-                Ok(decrypted) if decrypted == plaintext => {
-                    results.push(pass(test_name, "encrypt/decrypt roundtrip succeeded"));
-                }
-                Ok(_) => {
-                    results.push(fail(
-                        test_name,
-                        "decrypted plaintext does not match original",
-                    ));
-                }
-                Err(e) => {
-                    results.push(fail(test_name, format!("decryption failed: {:?}", e)));
-                }
-            }
-
-            // Tamper detection
-            let mut tampered = ciphertext.clone();
-            if let Some(last) = tampered.last_mut() {
-                *last ^= 0xFF;
-            }
-            let tamper_test = "AES-256-GCM tamper detection";
-            match backend.aes_256_gcm_decrypt(&key, &tampered) {
-                Err(_) => results.push(pass(tamper_test, "tampered ciphertext correctly rejected")),
-                Ok(_) => results.push(fail(
-                    tamper_test,
-                    "tampered ciphertext was accepted — authentication tag check failed",
-                )),
-            }
-        }
-        Err(e) => results.push(fail(test_name, format!("encryption failed: {:?}", e))),
+/// Turn a known-answer comparison into a `TestResult`. Details never carry
+/// output bytes (audit V4).
+fn kat<E: std::fmt::Debug>(name: &str, outcome: Result<bool, E>) -> TestResult {
+    match outcome {
+        Ok(true) => pass(name, "output matches the known answer"),
+        Ok(false) => fail(
+            name,
+            "output does not match the known answer (values redacted per audit V4)",
+        ),
+        Err(e) => fail(name, format!("backend error: {:?}", e)),
     }
+}
 
-    results
+/// `v` with its last bit flipped.
+fn flipped(v: &[u8]) -> Vec<u8> {
+    let mut v = v.to_vec();
+    if let Some(b) = v.last_mut() {
+        *b ^= 0x01;
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// AES-GCM KAT
+// ---------------------------------------------------------------------------
+
+/// AES-256-GCM known-answer tests on NIST CAVP `gcmEncryptExtIV256` Count=0:
+/// encrypt with the vector's IV must give exactly `CT || TAG`, decrypt of the
+/// vector must give `PT`, and a flipped tag must be rejected.
+pub fn run_symmetric_kats(backend: &dyn CryptoBackend) -> Vec<TestResult> {
+    let (key, iv) = (CAVP_AES256_GCM_KEY, CAVP_AES256_GCM_IV);
+    let expected = [CAVP_AES256_GCM_CT, CAVP_AES256_GCM_TAG].concat();
+    let enc = backend.aes_256_gcm_encrypt_with_iv(key, iv, &[], CAVP_AES256_GCM_PT);
+    let dec = backend.aes_256_gcm_decrypt_with_iv(key, iv, &[], &expected);
+    let tampered = backend.aes_256_gcm_decrypt_with_iv(key, iv, &[], &flipped(&expected));
+    vec![
+        kat("AES-256-GCM encrypt KAT", enc.map(|c| c == expected)),
+        kat(
+            "AES-256-GCM decrypt KAT",
+            dec.map(|p| p == CAVP_AES256_GCM_PT),
+        ),
+        kat::<()>("AES-256-GCM tamper detection", Ok(tampered.is_err())),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -251,180 +291,64 @@ pub fn run_hmac_kats(_backend: &dyn CryptoBackend) -> Vec<TestResult> {
 }
 
 // ---------------------------------------------------------------------------
-// RSA / ECDSA signing KATs
+// RSA / ECDSA signature KATs
 // ---------------------------------------------------------------------------
 
-/// Run RSA-PKCS1v15-SHA256 signing functional tests against a backend.
-///
-/// Generates a fresh key pair, signs a fixed message, verifies the
-/// signature, then **negative-tests** by mutating the message and
-/// confirming verification fails. This is the strongest test we can run
-/// without hard-coding NIST CAVP key material.
+/// RSA-2048 PKCS#1 v1.5 SHA-256 known-answer tests with a fixed key: the
+/// signature must equal the independently generated vector byte for byte,
+/// that vector must verify, and a flipped signature must not.
 pub fn run_rsa_signing_kats(backend: &dyn CryptoBackend) -> Vec<TestResult> {
-    let bits_to_test = [2048u32, 3072u32];
-    let msg = b"FIPS 140-3 RSA PKCS1v15 KAT message";
-    let mut results = Vec::new();
-
-    for &bits in &bits_to_test {
-        let test_name = format!("RSA-{bits}-PKCS1v15-SHA256 sign/verify");
-        match backend.generate_rsa_key_pair(bits, true) {
-            Ok((sk, modulus, pub_exp)) => {
-                let signature =
-                    match backend.rsa_pkcs1v15_sign(sk.as_bytes(), msg, Some(HashAlg::Sha256)) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            results.push(fail(test_name, format!("sign error: {:?}", e)));
-                            continue;
-                        }
-                    };
-
-                // Positive verification.
-                match backend.rsa_pkcs1v15_verify(
-                    &modulus,
-                    &pub_exp,
-                    msg,
-                    &signature,
-                    Some(HashAlg::Sha256),
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        results.push(fail(
-                            test_name,
-                            "verification returned false on a freshly produced signature",
-                        ));
-                        continue;
-                    }
-                    Err(e) => {
-                        results.push(fail(test_name, format!("verify error: {:?}", e)));
-                        continue;
-                    }
-                }
-
-                // Negative verification — flip a byte in the message.
-                let mut bad_msg = msg.to_vec();
-                bad_msg[0] ^= 0xFF;
-                match backend.rsa_pkcs1v15_verify(
-                    &modulus,
-                    &pub_exp,
-                    &bad_msg,
-                    &signature,
-                    Some(HashAlg::Sha256),
-                ) {
-                    Ok(false) | Err(_) => {
-                        results.push(pass(
-                            test_name,
-                            // Audit V4: redact signature hex from `details`.
-                            format!("RSA-{bits} sign/verify roundtrip + negative test passed"),
-                        ));
-                    }
-                    Ok(true) => {
-                        results.push(fail(
-                            test_name,
-                            "negative test FAILED: tampered message verified",
-                        ));
-                    }
-                }
-            }
-            Err(e) => {
-                results.push(fail(test_name, format!("keygen error: {:?}", e)));
-            }
-        }
-    }
-
-    results
+    let key = hex_decode(RSA_KAT_PKCS8_HEX).expect("embedded RSA KAT key is valid hex");
+    let expected = hex_decode(RSA_KAT_SIG_HEX).expect("embedded RSA KAT signature is valid hex");
+    let modulus = rsa_pkcs8_modulus(&key).expect("embedded RSA KAT key is PKCS#8");
+    // DER INTEGER carries a sign byte; CKA_MODULUS (what verify takes) does not.
+    let modulus = modulus.strip_prefix(&[0u8]).unwrap_or(modulus);
+    let e = [0x01, 0x00, 0x01];
+    let h = Some(HashAlg::Sha256);
+    let sig = backend.rsa_pkcs1v15_sign(&key, RSA_KAT_MSG, h);
+    let pos = backend.rsa_pkcs1v15_verify(modulus, &e, RSA_KAT_MSG, &expected, h);
+    let neg = backend.rsa_pkcs1v15_verify(modulus, &e, RSA_KAT_MSG, &flipped(&expected), h);
+    vec![
+        kat(
+            "RSA-2048-PKCS1v15-SHA256 sign KAT",
+            sig.map(|s| s == expected),
+        ),
+        kat("RSA-2048-PKCS1v15-SHA256 verify KAT", pos),
+        kat::<()>(
+            "RSA-2048-PKCS1v15-SHA256 flipped signature rejected",
+            Ok(!matches!(neg, Ok(true))),
+        ),
+    ]
 }
 
-/// Run ECDSA signing functional tests for P-256 and P-384.
-///
-/// As with RSA, this generates a fresh key pair, signs, verifies, and
-/// negative-verifies a tampered message.
+/// ECDSA P-256 / P-384 known-answer tests on the RFC 6979 A.2.5 / A.2.6
+/// `"sample"` vectors: the fixed signature must verify and a flipped one
+/// must not.
 pub fn run_ecdsa_signing_kats(backend: &dyn CryptoBackend) -> Vec<TestResult> {
-    let msg = b"FIPS 140-3 ECDSA KAT message";
-    let mut results = Vec::new();
-
-    // P-256
-    {
-        let test_name = "ECDSA-P256-SHA256 sign/verify";
-        match backend.generate_ec_p256_key_pair() {
-            Ok((sk, pk)) => match backend.ecdsa_p256_sign(sk.as_bytes(), msg) {
-                Ok(sig) => {
-                    let pos = backend.ecdsa_p256_verify(&pk, msg, &sig);
-                    let mut bad = msg.to_vec();
-                    bad[0] ^= 0xFF;
-                    let neg = backend.ecdsa_p256_verify(&pk, &bad, &sig);
-                    match (pos, neg) {
-                        (Ok(true), Ok(false)) | (Ok(true), Err(_)) => {
-                            results.push(pass(
-                                test_name,
-                                // Audit V4: redact signature hex.
-                                "P-256 sign/verify + negative test passed".to_string(),
-                            ));
-                        }
-                        (Ok(false), _) => {
-                            results.push(fail(
-                                test_name,
-                                "verification returned false on valid signature",
-                            ));
-                        }
-                        (_, Ok(true)) => {
-                            results.push(fail(
-                                test_name,
-                                "negative test FAILED: tampered message verified",
-                            ));
-                        }
-                        (Err(e), _) => {
-                            results.push(fail(test_name, format!("verify error: {:?}", e)));
-                        }
-                    }
-                }
-                Err(e) => results.push(fail(test_name, format!("sign error: {:?}", e))),
-            },
-            Err(e) => results.push(fail(test_name, format!("keygen error: {:?}", e))),
-        }
-    }
-
-    // P-384
-    {
-        let test_name = "ECDSA-P384-SHA384 sign/verify";
-        match backend.generate_ec_p384_key_pair() {
-            Ok((sk, pk)) => match backend.ecdsa_p384_sign(sk.as_bytes(), msg) {
-                Ok(sig) => {
-                    let pos = backend.ecdsa_p384_verify(&pk, msg, &sig);
-                    let mut bad = msg.to_vec();
-                    bad[0] ^= 0xFF;
-                    let neg = backend.ecdsa_p384_verify(&pk, &bad, &sig);
-                    match (pos, neg) {
-                        (Ok(true), Ok(false)) | (Ok(true), Err(_)) => {
-                            results.push(pass(
-                                test_name,
-                                // Audit V4: redact signature hex.
-                                "P-384 sign/verify + negative test passed".to_string(),
-                            ));
-                        }
-                        (Ok(false), _) => {
-                            results.push(fail(
-                                test_name,
-                                "verification returned false on valid signature",
-                            ));
-                        }
-                        (_, Ok(true)) => {
-                            results.push(fail(
-                                test_name,
-                                "negative test FAILED: tampered message verified",
-                            ));
-                        }
-                        (Err(e), _) => {
-                            results.push(fail(test_name, format!("verify error: {:?}", e)));
-                        }
-                    }
-                }
-                Err(e) => results.push(fail(test_name, format!("sign error: {:?}", e))),
-            },
-            Err(e) => results.push(fail(test_name, format!("keygen error: {:?}", e))),
-        }
-    }
-
-    results
+    let pk256 = sec1_uncompressed(CAVP_ECDSA_P256_QX, CAVP_ECDSA_P256_QY);
+    let sig256 = [CAVP_ECDSA_P256_R, CAVP_ECDSA_P256_S].concat();
+    let pk384 = sec1_uncompressed(CAVP_ECDSA_P384_QX, CAVP_ECDSA_P384_QY);
+    let sig384 = [CAVP_ECDSA_P384_R, CAVP_ECDSA_P384_S].concat();
+    let neg256 = backend.ecdsa_p256_verify(&pk256, CAVP_ECDSA_P256_MSG, &flipped(&sig256));
+    let neg384 = backend.ecdsa_p384_verify(&pk384, CAVP_ECDSA_P384_MSG, &flipped(&sig384));
+    vec![
+        kat(
+            "ECDSA-P256-SHA256 verify KAT",
+            backend.ecdsa_p256_verify(&pk256, CAVP_ECDSA_P256_MSG, &sig256),
+        ),
+        kat::<()>(
+            "ECDSA-P256-SHA256 flipped signature rejected",
+            Ok(!matches!(neg256, Ok(true))),
+        ),
+        kat(
+            "ECDSA-P384-SHA384 verify KAT",
+            backend.ecdsa_p384_verify(&pk384, CAVP_ECDSA_P384_MSG, &sig384),
+        ),
+        kat::<()>(
+            "ECDSA-P384-SHA384 flipped signature rejected",
+            Ok(!matches!(neg384, Ok(true))),
+        ),
+    ]
 }
 
 // ---------------------------------------------------------------------------
