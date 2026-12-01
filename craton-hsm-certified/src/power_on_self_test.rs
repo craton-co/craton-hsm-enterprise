@@ -13,7 +13,8 @@
 //! entry point into the crypto boundary; after the first call the latch
 //! short-circuits to the cached verdict without reinvoking the backend.
 
-use crate::error::CertResult;
+use crate::error::{CertError, CertResult};
+use crate::fsm::{ErrorReason, ModuleFsm, ZeroizeHook};
 use crate::test_harness::{run_all_kats_with_default_config, verify_all_pass};
 use craton_hsm::crypto::backend::CryptoBackend;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,20 +65,35 @@ impl PowerOnSelfTestLatch {
     /// Run the KAT suite exactly once. If the suite has already been run,
     /// return the cached verdict without touching the backend.
     ///
-    /// Returns `Ok(true)` when every KAT passed, `Ok(false)` when at
-    /// least one KAT failed. Propagates any error from the evidence
-    /// packager (currently none, but future iterations may capture
-    /// evidence here).
-    pub fn run_once_or_get(&self, backend: &mut dyn CryptoBackend) -> CertResult<bool> {
+    /// Returns `Ok(true)` when every KAT passed. When at least one KAT
+    /// failed (now or on the latched first run) `fsm` is driven into
+    /// `ErrorState` with [`ErrorReason::KatFailure`] (firing `hook` once)
+    /// before `Ok(false)` is returned, so a failed POST cannot be ignored.
+    #[must_use = "a failed POST leaves the module in ErrorState; check the verdict"]
+    pub fn run_once_or_get<H: ZeroizeHook>(
+        &self,
+        backend: &mut dyn CryptoBackend,
+        fsm: &ModuleFsm,
+        hook: &mut H,
+    ) -> CertResult<bool> {
+        let verdict = self.verdict_once(backend);
+        if !verdict {
+            fsm.enter_error_state(ErrorReason::KatFailure, hook)
+                .map_err(|e| CertError::Other(e.to_string()))?;
+        }
+        Ok(verdict)
+    }
+
+    fn verdict_once(&self, backend: &mut dyn CryptoBackend) -> bool {
         if let Some(&v) = self.passed.get() {
-            return Ok(v);
+            return v;
         }
         // Serialize the first-run path so only one thread drives the KATs.
         let _guard = self.run_lock.lock().expect("POST latch mutex poisoned");
         // Double-check after acquiring the mutex: another thread may
         // have populated the OnceLock while we waited.
         if let Some(&v) = self.passed.get() {
-            return Ok(v);
+            return v;
         }
 
         let results = run_all_kats_with_default_config(backend);
@@ -88,7 +104,7 @@ impl PowerOnSelfTestLatch {
         // Err and re-reading.
         let _ = self.passed.set(verdict);
         self.ran.store(true, Ordering::Release);
-        Ok(*self.passed.get().expect("verdict just set"))
+        *self.passed.get().expect("verdict just set")
     }
 }
 
@@ -103,27 +119,35 @@ impl PowerOnSelfTestLatch {
 ///
 /// ```ignore
 /// let latch = PowerOnSelfTestLatch::new();
+/// let fsm = ModuleFsm::new(default_fips_fsm());
 /// let mut be = AwsLcBackend::new_fips()?;
-/// run_fips_post_for_backend(&latch, &mut be, |b| b.mark_fips_post_passed())?;
+/// let ok = run_fips_post_for_backend(&latch, &mut be, &fsm, &mut hook, |b| {
+///     b.mark_fips_post_passed()
+/// })?;
 /// ```
 ///
 /// Returns `Ok(true)` when every KAT in the suite passed (and `mark_passed`
 /// was therefore invoked), `Ok(false)` when one or more KATs failed (and
-/// `mark_passed` was **not** invoked). Propagates errors from the latch.
+/// `mark_passed` was **not** invoked, and `fsm` is in `ErrorState`; see
+/// [`PowerOnSelfTestLatch::run_once_or_get`]). Propagates errors from the latch.
 ///
 /// The closure is invoked at most once per call. If the latch had already
 /// been driven by a prior call and it had passed previously, `mark_passed`
 /// is still invoked here — embedders may use that to gate replicas /
 /// per-thread state, where each backend instance needs its flag flipped.
-pub fn run_fips_post_for_backend<B>(
+#[must_use = "a failed POST leaves the module in ErrorState; check the verdict"]
+pub fn run_fips_post_for_backend<B, H>(
     latch: &PowerOnSelfTestLatch,
     backend: &mut B,
+    fsm: &ModuleFsm,
+    hook: &mut H,
     mark_passed: impl FnOnce(&mut B),
 ) -> CertResult<bool>
 where
     B: CryptoBackend,
+    H: ZeroizeHook,
 {
-    let verdict = latch.run_once_or_get(backend)?;
+    let verdict = latch.run_once_or_get(backend, fsm, hook)?;
     if verdict {
         mark_passed(backend);
     }
@@ -133,18 +157,62 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsm::{default_fips_fsm, ModuleState, NoopZeroizeHook};
+    use crate::test_stub::StubBackend;
     use craton_hsm::crypto::awslc_backend::AwsLcBackend;
 
     #[test]
     fn latch_short_circuits_on_second_call() {
         let latch = PowerOnSelfTestLatch::new();
+        let fsm = ModuleFsm::new(default_fips_fsm());
         let mut backend = AwsLcBackend;
         assert!(!latch.has_run());
-        let first = latch.run_once_or_get(&mut backend).unwrap();
+        let first = latch
+            .run_once_or_get(&mut backend, &fsm, &mut NoopZeroizeHook)
+            .unwrap();
+        assert!(first, "AwsLcBackend must pass the POST");
         assert!(latch.has_run());
         assert_eq!(latch.verdict(), Some(first));
-        let second = latch.run_once_or_get(&mut backend).unwrap();
+        let second = latch
+            .run_once_or_get(&mut backend, &fsm, &mut NoopZeroizeHook)
+            .unwrap();
         assert_eq!(first, second);
+        assert_ne!(fsm.current_state(), ModuleState::ErrorState);
+    }
+
+    struct RecordingHook(Option<ErrorReason>);
+    impl ZeroizeHook for RecordingHook {
+        fn zeroize(&mut self, reason: ErrorReason) {
+            self.0 = Some(reason);
+        }
+    }
+
+    #[test]
+    fn wrong_but_self_consistent_backend_fails_post_into_error_state() {
+        let latch = PowerOnSelfTestLatch::new();
+        let fsm = ModuleFsm::new(default_fips_fsm());
+        let mut hook = RecordingHook(None);
+        let mut backend = StubBackend::corrupting();
+        let verdict = latch
+            .run_once_or_get(&mut backend, &fsm, &mut hook)
+            .unwrap();
+        assert!(
+            !verdict,
+            "POST passed a backend with wrong GCM / RSA output"
+        );
+        assert_eq!(fsm.current_state(), ModuleState::ErrorState);
+        assert_eq!(hook.0, Some(ErrorReason::KatFailure));
+
+        // The latched failure also errors a fresh FSM, and mark_passed never runs.
+        let fsm2 = ModuleFsm::new(default_fips_fsm());
+        let mut marked = false;
+        let v =
+            run_fips_post_for_backend(&latch, &mut backend, &fsm2, &mut NoopZeroizeHook, |_| {
+                marked = true
+            })
+            .unwrap();
+        assert!(!v && !marked);
+        assert_eq!(fsm2.current_state(), ModuleState::ErrorState);
     }
 
     #[test]

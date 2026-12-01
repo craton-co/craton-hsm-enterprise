@@ -33,5 +33,7 @@ pub mod power_on_self_test;
 pub mod reproducibility;
 pub mod security_policy;
 pub mod test_harness;
+#[cfg(test)]
+mod test_stub;
 
 pub use error::{CertError, CertResult};
