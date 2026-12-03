@@ -478,15 +478,19 @@ fn open_and_login(ctx: &Pkcs11, slot: Slot, pin: &str) -> HsmResult<Session> {
     // The double-allocation for the duration of `C_Login` is negligible.
     let owned_pin: Zeroizing<String> = Zeroizing::new(pin.to_owned());
     let auth_pin = AuthPin::new((*owned_pin).clone());
-    session
-        .login(UserType::User, Some(&auth_pin))
-        .map_err(|e| match &e {
-            CryptokiError::Pkcs11(RvError::PinIncorrect, _) => HsmError::PinIncorrect,
-            CryptokiError::Pkcs11(RvError::PinLocked, _) => HsmError::PinLocked,
-            // SAFETY: cryptoki Display impl for CryptokiError does not
-            // embed any PIN bytes; only the structural error variant.
-            _ => HsmError::ConfigError(format!("C_Login failed: {}", e)),
-        })?;
+    match session.login(UserType::User, Some(&auth_pin)) {
+        // Login state is per application, not per session (PKCS#11 §5.6): every
+        // pooled session after the first finds the user already logged in.
+        Err(CryptokiError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => Ok(()),
+        other => other,
+    }
+    .map_err(|e| match &e {
+        CryptokiError::Pkcs11(RvError::PinIncorrect, _) => HsmError::PinIncorrect,
+        CryptokiError::Pkcs11(RvError::PinLocked, _) => HsmError::PinLocked,
+        // SAFETY: cryptoki Display impl for CryptokiError does not
+        // embed any PIN bytes; only the structural error variant.
+        _ => HsmError::ConfigError(format!("C_Login failed: {}", e)),
+    })?;
     Ok(session)
 }
 
