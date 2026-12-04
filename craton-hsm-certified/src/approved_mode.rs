@@ -336,7 +336,7 @@ impl std::error::Error for ApprovedModeRejection {}
 /// let cfg = default_fips_config();
 ///
 /// // Approved primitives pass.
-/// check_mechanism_approved("AES-256-GCM", &cfg).expect("AES-256-GCM approved");
+/// check_mechanism_approved("AES-256", &cfg).expect("AES-256 approved");
 ///
 /// // SHA-1 is rejected under the default FIPS configuration.
 /// assert!(matches!(

@@ -11,8 +11,8 @@
 //!
 //!   KEY        = 6ed76d2d97c69fd1339589523931f2a6cff554b15f738f21ec72dd97a7330907
 //!   IV         = 851e8764776e6796aab722dbb644ace8
-//!   PLAINTEXT  = 6bc1bee22e409f96e93d7e117393172a
-//!   CIPHERTEXT = 6282b8c05c5c1530b97d4816ca434762
+//!   PLAINTEXT  = 6282b8c05c5c1530b97d4816ca434762
+//!   CIPHERTEXT = 6acc04142e100a65f51b97adf5172c41
 
 use craton_hsm::crypto::awslc_backend::AwsLcBackend;
 use craton_hsm::crypto::backend::CryptoBackend;
@@ -32,8 +32,8 @@ fn cavp_aes_cbc_256_cbcmmt256_count0() {
 
     let key = hex("6ed76d2d97c69fd1339589523931f2a6cff554b15f738f21ec72dd97a7330907");
     let iv = hex("851e8764776e6796aab722dbb644ace8");
-    let pt = hex("6bc1bee22e409f96e93d7e117393172a");
-    let ct = hex("6282b8c05c5c1530b97d4816ca434762");
+    let pt = hex("6282b8c05c5c1530b97d4816ca434762");
+    let ct = hex("6acc04142e100a65f51b97adf5172c41");
 
     // Encrypt path.
     let produced_ct = backend

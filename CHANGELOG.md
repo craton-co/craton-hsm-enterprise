@@ -70,7 +70,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `craton-hsm-nxp`, `craton-hsm-infineon`, `craton-hsm-cng` marked `publish = false` in `Cargo.toml`.
 - KMIP Cargo description corrected to "KMIP 2.1 wire encoding, subset of operations" to match the implemented operation surface (TTLV wire format follows OASIS KMIP 2.1; not all 2.1 operations are implemented).
 - `SECURITY.md` now documents the release signing + SBOM verification workflow.
-- `LICENSE-BSL` product name updated from "RustHSM Enterprise 0.1.0" to "Craton HSM Enterprise 0.1.1".
 - `README.md` now explicitly frames the project as **source-available** (not OSI open-source) with the competing-use carve-out called out in the header.
 
 ## [0.1.1] - 2026-04-06
