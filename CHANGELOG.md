@@ -7,6 +7,30 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Follow-up to the craton-hsm December 2026 security audit.
+
+### Changed
+- Built against `craton-hsm` 0.11.5. Every backend implements its new
+  `CryptoBackend` surface: P-521 (sign, verify, prehashed, keygen, ECDH),
+  AES-GCM with a caller IV and AAD, the raw ECDH shared secret, the RSA-OAEP
+  label.
+  NXP and Infineon return `FunctionNotSupported` for the new operations.
+- ECDSA signatures from the AWS-LC, OpenSSL and CNG backends are raw `r || s`
+  (PKCS#11 v3.2 §2.3.1), as core expects, not DER.
+- The approved-mode wrapper refuses P-521, which its policy does not list yet.
+
+### Fixed
+- `craton-hsm-cng`: AES key wrap was CBC, not RFC 3394, so its output
+  matched no other implementation; it is now RFC 3394 on AES-ECB with a
+  constant-time integrity check. Keys wrapped by the old code do not unwrap.
+- `craton-hsm-cng`: the RSA-OAEP label is bound into the ciphertext; P-521
+  uses SHA-512 and 521-bit keys; ECDH derives the same key as core.
+- `craton-hsm-pkcs11`: sessions after the first in the pool no longer fail
+  with `CKR_USER_ALREADY_LOGGED_IN`; the OAEP label reaches the
+  token.
+- Test vectors: the AES-CBC CBCMMT256 Count=0 KATs used the SP 800-38A
+  plaintext, and an approved-mode doc example used an unknown mechanism name.
+
 ## [0.1.2] - 2026-05-10
 
 ### Security

@@ -74,8 +74,8 @@ fn cavp_ecdsa_p384_verify_rfc6979_a26() {
          A329C145786E679E7B82C71A38628AC8",
     );
 
-    // DER-encode (r, s) as an ECDSA-Sig-Value SEQUENCE.
-    let sig = der_encode_ecdsa_pair(&r, &s);
+    // PKCS#11 ECDSA signatures are raw r || s (v3.2 §2.3.1).
+    let sig = [r, s].concat();
 
     let ok = backend
         .ecdsa_p384_verify(&pk, b"sample", &sig)
@@ -87,40 +87,6 @@ fn cavp_ecdsa_p384_verify_rfc6979_a26() {
         .ecdsa_p384_verify(&pk, b"Sample", &sig)
         .expect("ECDSA-P384 verify call must not error");
     assert!(!ok_neg, "tampered message accepted");
-}
-
-/// Build an ECDSA `Sig-Value` SEQUENCE: SEQ { INTEGER r, INTEGER s }.
-fn der_encode_ecdsa_pair(r: &[u8], s: &[u8]) -> Vec<u8> {
-    fn enc_int(v: &[u8]) -> Vec<u8> {
-        // Strip leading zeros.
-        let mut i = 0;
-        while i + 1 < v.len() && v[i] == 0 {
-            i += 1;
-        }
-        let trimmed = &v[i..];
-        // Re-prepend a single 0 if high bit is set (positive integer).
-        let mut buf = Vec::new();
-        if !trimmed.is_empty() && (trimmed[0] & 0x80) != 0 {
-            buf.push(0x00);
-        }
-        buf.extend_from_slice(trimmed);
-        let mut out = Vec::with_capacity(2 + buf.len());
-        out.push(0x02);
-        out.push(buf.len() as u8);
-        out.extend_from_slice(&buf);
-        out
-    }
-    let r_enc = enc_int(r);
-    let s_enc = enc_int(s);
-    let mut body = Vec::with_capacity(r_enc.len() + s_enc.len());
-    body.extend_from_slice(&r_enc);
-    body.extend_from_slice(&s_enc);
-    let mut out = Vec::with_capacity(2 + body.len());
-    out.push(0x30);
-    assert!(body.len() < 0x80, "test vectors all fit short-form length");
-    out.push(body.len() as u8);
-    out.extend_from_slice(&body);
-    out
 }
 
 // ----------------------------------------------------------------------------
@@ -166,8 +132,8 @@ fn cavp_ed25519_verify_rfc8032_test1() {
 // COUNT = 0
 // KEY        = 6ed76d2d97c69fd1339589523931f2a6cff554b15f738f21ec72dd97a7330907
 // IV         = 851e8764776e6796aab722dbb644ace8
-// CIPHERTEXT = 6282b8c05c5c1530b97d4816ca434762
-// PLAINTEXT  = 6bc1bee22e409f96e93d7e117393172a
+// CIPHERTEXT = 6acc04142e100a65f51b97adf5172c41
+// PLAINTEXT  = 6282b8c05c5c1530b97d4816ca434762
 
 #[test]
 fn cavp_aes_cbc_256_cbcmmt256_count0_decrypt() {
@@ -175,8 +141,8 @@ fn cavp_aes_cbc_256_cbcmmt256_count0_decrypt() {
 
     let key = hex("6ed76d2d97c69fd1339589523931f2a6cff554b15f738f21ec72dd97a7330907");
     let iv = hex("851e8764776e6796aab722dbb644ace8");
-    let ct = hex("6282b8c05c5c1530b97d4816ca434762");
-    let expected_pt = hex("6bc1bee22e409f96e93d7e117393172a");
+    let ct = hex("6acc04142e100a65f51b97adf5172c41");
+    let expected_pt = hex("6282b8c05c5c1530b97d4816ca434762");
 
     let pt = backend
         .aes_cbc_decrypt(&key, &iv, &ct)

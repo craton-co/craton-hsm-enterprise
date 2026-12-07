@@ -120,9 +120,6 @@ mod cng_impl {
     // AES-GCM tag size (128 bits).
     const AES_GCM_TAG_SIZE: usize = 16;
 
-    // AES key-wrap overhead (one 64-bit block).
-    const AES_KW_OVERHEAD: usize = 8;
-
     // Magic values for BCrypt key blobs.
     const BCRYPT_RSAPUBLIC_MAGIC: u32 = 0x31415352; // "RSA1"
     const BCRYPT_RSAFULLPRIVATE_MAGIC: u32 = 0x33415352; // "RSA3"
@@ -136,6 +133,10 @@ mod cng_impl {
     const BCRYPT_ECDH_PRIVATE_P256_MAGIC: u32 = 0x324B4345; // "ECK2"
     const BCRYPT_ECDH_PUBLIC_P384_MAGIC: u32 = 0x334B4345; // "ECK3"
     const BCRYPT_ECDH_PRIVATE_P384_MAGIC: u32 = 0x344B4345; // "ECK4"
+    const BCRYPT_ECDSA_PUBLIC_P521_MAGIC: u32 = 0x35534345; // "ECS5"
+    const BCRYPT_ECDSA_PRIVATE_P521_MAGIC: u32 = 0x36534345; // "ECS6"
+    const BCRYPT_ECDH_PUBLIC_P521_MAGIC: u32 = 0x354B4345; // "ECK5"
+    const BCRYPT_ECDH_PRIVATE_P521_MAGIC: u32 = 0x364B4345; // "ECK6"
 
     // ========================================================================
     // RAII handle wrappers
@@ -375,20 +376,6 @@ mod cng_impl {
         ntstatus_to_hsm_error(status)
     }
 
-    /// Test-only re-export of  so cross-platform tests can
-    /// exercise canonical-DER rejection without needing a CNG handle.
-    #[cfg(test)]
-    pub(super) fn __test_der_to_raw(der: &[u8], curve_size: usize) -> HsmResult<Vec<u8>> {
-        der_ecdsa_to_raw(der, curve_size)
-    }
-
-    /// Test-only re-export of  for cross-platform tests of
-    /// long-form length encoding (P-521 future-proofing).
-    #[cfg(test)]
-    pub(super) fn __test_raw_to_der(raw: &[u8]) -> HsmResult<Vec<u8>> {
-        raw_ecdsa_to_der(raw)
-    }
-
     /// Test-only re-export of  for the constant-time padding test.
     #[cfg(test)]
     pub(super) fn __test_pkcs7_unpad(data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -561,20 +548,47 @@ mod cng_impl {
     // AES-GCM encrypt/decrypt helpers
     // ========================================================================
 
+    /// Random-nonce AES-GCM: `nonce || ciphertext || tag`.
     fn aes_gcm_encrypt_impl(
         backend: &CngBackend,
         key_bytes: &[u8],
         plaintext: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        if key_bytes.len() != 32 {
+        let mut nonce = [0u8; AES_GCM_NONCE_SIZE];
+        gen_random(&mut nonce)?;
+        let sealed = aes_gcm_seal(backend, key_bytes, &nonce, &[], plaintext)?;
+        let mut result = Vec::with_capacity(AES_GCM_NONCE_SIZE + sealed.len());
+        result.extend_from_slice(&nonce);
+        result.extend_from_slice(&sealed);
+        Ok(result)
+    }
+
+    fn check_gcm_inputs(key_bytes: &[u8], nonce: &[u8]) -> HsmResult<()> {
+        if !matches!(key_bytes.len(), 16 | 24 | 32) {
             return Err(HsmError::KeySizeRange);
         }
+        if nonce.len() != AES_GCM_NONCE_SIZE {
+            return Err(HsmError::MechanismParamInvalid);
+        }
+        Ok(())
+    }
 
+    /// AES-GCM under a caller nonce and AAD: `ciphertext || tag`.
+    fn aes_gcm_seal(
+        backend: &CngBackend,
+        key_bytes: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        check_gcm_inputs(key_bytes, nonce)?;
         let alg = backend.alg_for(BCRYPT_AES_ALGORITHM, 0, Some(BCRYPT_CHAIN_MODE_GCM))?;
         let key = create_symmetric_key(&alg, key_bytes)?;
 
-        let mut nonce = [0u8; AES_GCM_NONCE_SIZE];
-        gen_random(&mut nonce)?;
+        // Owned copies: BCrypt takes `*mut`, which must not alias the caller's `&[u8]`.
+        let mut nonce = <[u8; AES_GCM_NONCE_SIZE]>::try_from(nonce)
+            .map_err(|_| HsmError::MechanismParamInvalid)?;
+        let mut aad = aad.to_vec();
 
         let mut tag = [0u8; AES_GCM_TAG_SIZE];
         let mut ciphertext = vec![0u8; plaintext.len()];
@@ -584,8 +598,12 @@ mod cng_impl {
             dwInfoVersion: 1, // BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION
             pbNonce: nonce.as_mut_ptr(),
             cbNonce: AES_GCM_NONCE_SIZE as u32,
-            pbAuthData: ptr::null_mut(),
-            cbAuthData: 0,
+            pbAuthData: if aad.is_empty() {
+                ptr::null_mut()
+            } else {
+                aad.as_mut_ptr()
+            },
+            cbAuthData: aad.len() as u32,
             pbTag: tag.as_mut_ptr(),
             cbTag: AES_GCM_TAG_SIZE as u32,
             pbMacContext: ptr::null_mut(),
@@ -623,45 +641,47 @@ mod cng_impl {
             return Err(HsmError::GeneralError);
         }
 
-        // Output format: nonce (12) || ciphertext (N) || tag (16)
-        let mut result =
-            Vec::with_capacity(AES_GCM_NONCE_SIZE + ct_len as usize + AES_GCM_TAG_SIZE);
-        result.extend_from_slice(&nonce);
+        let mut result = Vec::with_capacity(ct_len as usize + AES_GCM_TAG_SIZE);
         result.extend_from_slice(&ciphertext[..ct_len as usize]);
         result.extend_from_slice(&tag);
         Ok(result)
     }
 
+    /// Inverse of [`aes_gcm_encrypt_impl`]: `data` is `nonce || ciphertext || tag`.
     fn aes_gcm_decrypt_impl(
         backend: &CngBackend,
         key_bytes: &[u8],
         data: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        if key_bytes.len() != 32 {
-            return Err(HsmError::KeySizeRange);
-        }
-
-        let min_len = AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE;
-        if data.len() < min_len {
+        if data.len() < AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE {
             return Err(HsmError::EncryptedDataInvalid);
         }
+        let (nonce, sealed) = data.split_at(AES_GCM_NONCE_SIZE);
+        aes_gcm_open(backend, key_bytes, nonce, &[], sealed)
+    }
 
-        let ct_len = data.len() - AES_GCM_NONCE_SIZE - AES_GCM_TAG_SIZE;
-        let ciphertext = &data[AES_GCM_NONCE_SIZE..AES_GCM_NONCE_SIZE + ct_len];
+    /// Inverse of [`aes_gcm_seal`]: `data` is `ciphertext || tag`.
+    fn aes_gcm_open(
+        backend: &CngBackend,
+        key_bytes: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+        data: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        check_gcm_inputs(key_bytes, nonce)?;
+        if data.len() < AES_GCM_TAG_SIZE {
+            return Err(HsmError::EncryptedDataInvalid);
+        }
+        let ct_len = data.len() - AES_GCM_TAG_SIZE;
+        let ciphertext = &data[..ct_len];
 
-        // Audit fix (CNG aliasing): the previous implementation pointed
-        // `pbNonce` / `pbTag` directly at byte ranges inside the immutable
-        // `data: &[u8]` slice, casting `*const u8` → `*mut u8`. That casts
-        // away the borrow's mutability invariant — CNG's signature is
-        // `*mut`, and even though Windows treats those as read-only for
-        // AES-GCM decrypt, aliasing a `&[u8]` as `*mut u8` is undefined
-        // behaviour in Rust. Copy nonce and tag into local stack arrays
-        // first so the `*mut` pointers handed to BCrypt own their own
-        // backing memory and never alias the caller's slice.
-        let mut nonce_buf = [0u8; AES_GCM_NONCE_SIZE];
-        nonce_buf.copy_from_slice(&data[..AES_GCM_NONCE_SIZE]);
+        // Owned copies of nonce, tag and AAD: BCrypt takes `*mut`, which must
+        // not alias the caller's `&[u8]` (undefined behaviour in Rust).
+        let mut nonce_buf = <[u8; AES_GCM_NONCE_SIZE]>::try_from(nonce)
+            .map_err(|_| HsmError::MechanismParamInvalid)?;
         let mut tag_buf = [0u8; AES_GCM_TAG_SIZE];
-        tag_buf.copy_from_slice(&data[AES_GCM_NONCE_SIZE + ct_len..]);
+        tag_buf.copy_from_slice(&data[ct_len..]);
+        let mut aad = aad.to_vec();
 
         let alg = backend.alg_for(BCRYPT_AES_ALGORITHM, 0, Some(BCRYPT_CHAIN_MODE_GCM))?;
         let key = create_symmetric_key(&alg, key_bytes)?;
@@ -676,8 +696,12 @@ mod cng_impl {
             dwInfoVersion: 1,
             pbNonce: nonce_buf.as_mut_ptr(),
             cbNonce: AES_GCM_NONCE_SIZE as u32,
-            pbAuthData: ptr::null_mut(),
-            cbAuthData: 0,
+            pbAuthData: if aad.is_empty() {
+                ptr::null_mut()
+            } else {
+                aad.as_mut_ptr()
+            },
+            cbAuthData: aad.len() as u32,
             pbTag: tag_buf.as_mut_ptr(),
             cbTag: AES_GCM_TAG_SIZE as u32,
             pbMacContext: ptr::null_mut(),
@@ -1818,10 +1842,13 @@ mod cng_impl {
         const OID_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
         // secp384r1 = 1.3.132.0.34
         const OID_P384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+        // secp521r1 = 1.3.132.0.35
+        const OID_P521: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x23];
 
         let curve_oid: &[u8] = match curve_size {
             32 => OID_P256,
             48 => OID_P384,
+            66 => OID_P521,
             _ => return Err(HsmError::KeySizeRange),
         };
 
@@ -2103,144 +2130,13 @@ mod cng_impl {
         Ok((x, y))
     }
 
-    /// CNG ECDSA produces raw R||S signatures; the trait expects DER-encoded.
-    fn raw_ecdsa_to_der(raw: &[u8]) -> HsmResult<Vec<u8>> {
-        if raw.len() % 2 != 0 {
-            return Err(HsmError::SignatureInvalid);
+    /// The digest CKM_ECDSA_SHA* pairs with each curve: SHA-256, SHA-384, SHA-512.
+    fn ecdsa_hash_for(curve_size: usize) -> *const u16 {
+        match curve_size {
+            32 => BCRYPT_SHA256_ALGORITHM,
+            48 => BCRYPT_SHA384_ALGORITHM,
+            _ => BCRYPT_SHA512_ALGORITHM,
         }
-        let half = raw.len() / 2;
-        let r = &raw[..half];
-        let s = &raw[half..];
-
-        fn encode_integer(val: &[u8]) -> Vec<u8> {
-            // Strip leading zeros but keep at least one byte.
-            let stripped = match val.iter().position(|&b| b != 0) {
-                Some(pos) => &val[pos..],
-                None => &[0],
-            };
-            let needs_pad = stripped[0] & 0x80 != 0;
-            let len = stripped.len() + if needs_pad { 1 } else { 0 };
-            let mut out = Vec::with_capacity(2 + len);
-            out.push(0x02); // INTEGER tag
-            out.push(len as u8);
-            if needs_pad {
-                out.push(0x00);
-            }
-            out.extend_from_slice(stripped);
-            out
-        }
-
-        let r_enc = encode_integer(r);
-        let s_enc = encode_integer(s);
-        let seq_len = r_enc.len() + s_enc.len();
-
-        let mut der = Vec::with_capacity(4 + seq_len);
-        der.push(0x30); // SEQUENCE tag
-                        // Length encoding per X.690 Section 8.1.3:
-                        //   short form     for 0..=127
-                        //   long form 0x81 for 128..=255
-                        //   long form 0x82 for 256..=65535 (P-521 reaches this; future-proof)
-        if seq_len < 128 {
-            der.push(seq_len as u8);
-        } else if seq_len <= 0xFF {
-            der.push(0x81);
-            der.push(seq_len as u8);
-        } else if seq_len <= 0xFFFF {
-            der.push(0x82);
-            der.push((seq_len >> 8) as u8);
-            der.push(seq_len as u8);
-        } else {
-            // ECDSA SEQUENCEs do not legitimately exceed 65535 bytes for any
-            // curve we support; refuse to emit a structurally invalid blob.
-            return Err(HsmError::SignatureInvalid);
-        }
-        der.extend_from_slice(&r_enc);
-        der.extend_from_slice(&s_enc);
-        Ok(der)
-    }
-
-    /// Parse DER-encoded ECDSA signature back to raw R||S for CNG.
-    ///
-    /// Strictly enforces canonical DER per X.690 Section 10:
-    /// * SEQUENCE length uses the shortest form (single-byte 0..127, or
-    ///   `0x81 <len>` for 128..255). Long-form `0x82+` is rejected because
-    ///   ECDSA SEQUENCEs never exceed 255 bytes for P-256/P-384.
-    /// * No trailing bytes after the SEQUENCE - prevents signature
-    ///   malleability where a verifier accepts the signature concatenated
-    ///   with arbitrary trailing junk.
-    /// * No trailing bytes inside the SEQUENCE after the second INTEGER.
-    fn der_ecdsa_to_raw(der: &[u8], curve_size: usize) -> HsmResult<Vec<u8>> {
-        // Minimal DER parser for SEQUENCE { INTEGER r, INTEGER s }.
-        if der.len() < 6 || der[0] != 0x30 {
-            return Err(HsmError::SignatureInvalid);
-        }
-
-        let (seq_len, seq_start): (usize, usize) = if der[1] & 0x80 == 0 {
-            (der[1] as usize, 2)
-        } else if der[1] == 0x81 {
-            // Long-form must use the shortest form: a value < 128 must be
-            // encoded as the single byte itself, not as 0x81 0xXX.
-            if der.len() < 3 {
-                return Err(HsmError::SignatureInvalid);
-            }
-            let l = der[2] as usize;
-            if l < 128 {
-                return Err(HsmError::SignatureInvalid);
-            }
-            (l, 3)
-        } else {
-            // Reject 0x82+ - ECDSA over P-256/P-384 never produces SEQUENCEs
-            // >= 256 bytes, so any 0x82+ length octet is non-canonical.
-            return Err(HsmError::SignatureInvalid);
-        };
-
-        // Reject trailing bytes after the SEQUENCE (signature malleability).
-        let total_len = match seq_start.checked_add(seq_len) {
-            Some(n) => n,
-            None => return Err(HsmError::SignatureInvalid),
-        };
-        if total_len != der.len() {
-            return Err(HsmError::SignatureInvalid);
-        }
-
-        let seq_data = &der[seq_start..seq_start + seq_len];
-
-        fn parse_integer(data: &[u8]) -> HsmResult<(&[u8], &[u8])> {
-            if data.len() < 2 || data[0] != 0x02 {
-                return Err(HsmError::SignatureInvalid);
-            }
-            let len = data[1] as usize;
-            if data.len() < 2 + len {
-                return Err(HsmError::SignatureInvalid);
-            }
-            Ok((&data[2..2 + len], &data[2 + len..]))
-        }
-
-        let (r_bytes, rest) = parse_integer(seq_data)?;
-        let (s_bytes, tail) = parse_integer(rest)?;
-
-        // Reject trailing bytes inside the SEQUENCE.
-        if !tail.is_empty() {
-            return Err(HsmError::SignatureInvalid);
-        }
-
-        fn pad_to_size(val: &[u8], size: usize) -> HsmResult<Vec<u8>> {
-            // Strip leading zeros.
-            let stripped = match val.iter().position(|&b| b != 0) {
-                Some(pos) => &val[pos..],
-                None => &[0],
-            };
-            if stripped.len() > size {
-                return Err(HsmError::SignatureInvalid);
-            }
-            let mut padded = vec![0u8; size];
-            padded[size - stripped.len()..].copy_from_slice(stripped);
-            Ok(padded)
-        }
-
-        let mut raw = pad_to_size(r_bytes, curve_size)?;
-        raw.extend_from_slice(&pad_to_size(s_bytes, curve_size)?);
-        Ok(raw)
     }
 
     fn ecdsa_sign_impl(
@@ -2255,11 +2151,7 @@ mod cng_impl {
         let key = import_ecdsa_private_key(&alg, private_key_bytes, curve_size, private_magic)?;
 
         // ECDSA in CNG signs a hash, not raw data.
-        let hash_alg_id = if curve_size == 32 {
-            BCRYPT_SHA256_ALGORITHM
-        } else {
-            BCRYPT_SHA384_ALGORITHM
-        };
+        let hash_alg_id = ecdsa_hash_for(curve_size);
         let digest = bcrypt_hash(backend, hash_alg_id, data)?;
 
         let mut sig_len = 0u32;
@@ -2299,8 +2191,8 @@ mod cng_impl {
         }
         raw_sig.truncate(sig_len as usize);
 
-        // Convert raw R||S to DER for the trait interface.
-        raw_ecdsa_to_der(&raw_sig)
+        // PKCS#11 §2.3.1: the signature is raw r || s, which is CNG's own format.
+        Ok(raw_sig)
     }
 
     fn ecdsa_verify_impl(
@@ -2308,21 +2200,21 @@ mod cng_impl {
         alg_id: *const u16,
         public_key_sec1: &[u8],
         data: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
         curve_size: usize,
         public_magic: u32,
     ) -> HsmResult<bool> {
         let alg = backend.alg_for(alg_id, 0, None)?;
         let key = import_ecdsa_public_key(&alg, public_key_sec1, curve_size, public_magic)?;
 
-        let hash_alg_id = if curve_size == 32 {
-            BCRYPT_SHA256_ALGORITHM
-        } else {
-            BCRYPT_SHA384_ALGORITHM
-        };
+        let hash_alg_id = ecdsa_hash_for(curve_size);
         let digest = bcrypt_hash(backend, hash_alg_id, data)?;
 
-        let raw_sig = der_ecdsa_to_raw(signature_der, curve_size)?;
+        // PKCS#11 §2.3.1: raw r || s, as CNG takes it.
+        if signature.len() != 2 * curve_size {
+            return Err(HsmError::SignatureInvalid);
+        }
+        let raw_sig = signature;
 
         // SAFETY: key is a valid ECDSA public key. digest and raw_sig are valid buffers.
         let status = unsafe {
@@ -2386,7 +2278,7 @@ mod cng_impl {
             return Err(ntstatus_to_hsm_error(status));
         }
         raw_sig.truncate(sig_len as usize);
-        raw_ecdsa_to_der(&raw_sig)
+        Ok(raw_sig)
     }
 
     fn ecdsa_verify_prehashed_impl(
@@ -2394,13 +2286,17 @@ mod cng_impl {
         alg_id: *const u16,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
         curve_size: usize,
         public_magic: u32,
     ) -> HsmResult<bool> {
         let alg = backend.alg_for(alg_id, 0, None)?;
         let key = import_ecdsa_public_key(&alg, public_key_sec1, curve_size, public_magic)?;
-        let raw_sig = der_ecdsa_to_raw(signature_der, curve_size)?;
+        // PKCS#11 §2.3.1: raw r || s, as CNG takes it.
+        if signature.len() != 2 * curve_size {
+            return Err(HsmError::SignatureInvalid);
+        }
+        let raw_sig = signature;
 
         // SAFETY: key is a valid ECDSA public key. digest and raw_sig are valid.
         let status = unsafe {
@@ -2435,14 +2331,16 @@ mod cng_impl {
         public_exponent: &[u8],
         plaintext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         let alg = backend.alg_for(BCRYPT_RSA_ALGORITHM, 0, None)?;
         let key = import_rsa_public_key(&alg, modulus, public_exponent)?;
 
+        // CNG reads the label through a `*mut`; it never writes it.
         let pad_info = BCRYPT_OAEP_PADDING_INFO {
             pszAlgId: oaep_hash_to_bcrypt(hash_alg),
-            pbLabel: ptr::null_mut(),
-            cbLabel: 0,
+            pbLabel: label.as_ptr() as *mut u8,
+            cbLabel: label.len() as u32,
         };
 
         // Query output size.
@@ -2494,14 +2392,15 @@ mod cng_impl {
         private_key_der: &[u8],
         ciphertext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         let alg = backend.alg_for(BCRYPT_RSA_ALGORITHM, 0, None)?;
         let key = import_rsa_private_key(&alg, private_key_der)?;
 
         let pad_info = BCRYPT_OAEP_PADDING_INFO {
             pszAlgId: oaep_hash_to_bcrypt(hash_alg),
-            pbLabel: ptr::null_mut(),
-            cbLabel: 0,
+            pbLabel: label.as_ptr() as *mut u8,
+            cbLabel: label.len() as u32,
         };
 
         // Query output size.
@@ -2699,6 +2598,15 @@ mod cng_impl {
         ))
     }
 
+    /// Curve order bit length: P-521's 66-byte coordinates carry 521 bits.
+    fn curve_bits(curve_size: usize) -> u32 {
+        if curve_size == 66 {
+            521
+        } else {
+            (curve_size * 8) as u32
+        }
+    }
+
     fn generate_ec_key_pair_impl(
         backend: &CngBackend,
         alg_id: *const u16,
@@ -2709,7 +2617,7 @@ mod cng_impl {
 
         // SAFETY: alg is a valid ECDSA algorithm handle.
         let status = unsafe {
-            BCryptGenerateKeyPair(alg.as_raw(), &mut key_handle, (curve_size * 8) as u32, 0)
+            BCryptGenerateKeyPair(alg.as_raw(), &mut key_handle, curve_bits(curve_size), 0)
         };
         if status != STATUS_SUCCESS {
             return Err(ntstatus_to_hsm_error(status));
@@ -2779,97 +2687,178 @@ mod cng_impl {
     }
 
     // ========================================================================
-    // AES key wrap/unwrap (RFC 3394)
+    // AES key wrap/unwrap (RFC 3394, RFC 5649)
     // ========================================================================
 
+    /// RFC 3394 default initial value.
+    const KW_IV: [u8; 8] = [0xA6; 8];
+    /// RFC 5649 alternative initial value prefix; the low half is the length.
+    const KWP_PREFIX: [u8; 4] = [0xA6, 0x59, 0x59, 0xA6];
+
+    /// One AES block through `key` (an ECB key), in place.
+    fn ecb_block(key: &KeyHandle, block: &mut [u8; 16], encrypt: bool) -> HsmResult<()> {
+        let mut out = Zeroizing::new([0u8; 16]);
+        let mut out_len = 0u32;
+        // SAFETY: `key` is a valid AES-ECB key; both buffers are one block.
+        let status = unsafe {
+            let f = if encrypt {
+                BCryptEncrypt
+            } else {
+                BCryptDecrypt
+            };
+            f(
+                key.as_raw(),
+                block.as_mut_ptr(),
+                16,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                out.as_mut_ptr(),
+                16,
+                &mut out_len,
+                0,
+            )
+        };
+        if status != STATUS_SUCCESS {
+            return Err(ntstatus_to_hsm_error(status));
+        }
+        if out_len != 16 {
+            return Err(HsmError::GeneralError);
+        }
+        block.copy_from_slice(&*out);
+        Ok(())
+    }
+
+    fn ecb_key(backend: &CngBackend, wrapping_key: &[u8]) -> HsmResult<KeyHandle> {
+        if !matches!(wrapping_key.len(), 16 | 24 | 32) {
+            return Err(HsmError::KeySizeRange);
+        }
+        let alg = backend.alg_for(BCRYPT_AES_ALGORITHM, 0, Some(BCRYPT_CHAIN_MODE_ECB))?;
+        create_symmetric_key(&alg, wrapping_key)
+    }
+
+    /// RFC 3394 §2.2.1 wrapping function W over the 64-bit blocks of `p` (n ≥ 2).
+    fn kw_w(key: &KeyHandle, iv: [u8; 8], p: &[u8]) -> HsmResult<Vec<u8>> {
+        let n = p.len() / 8;
+        let mut a = iv;
+        let mut r = Zeroizing::new(p.to_vec());
+        let mut b = Zeroizing::new([0u8; 16]);
+        for j in 0..6 {
+            for i in 0..n {
+                b[..8].copy_from_slice(&a);
+                b[8..].copy_from_slice(&r[i * 8..i * 8 + 8]);
+                ecb_block(key, &mut b, true)?;
+                let t = ((n * j + i + 1) as u64).to_be_bytes();
+                for k in 0..8 {
+                    a[k] = b[k] ^ t[k];
+                }
+                r[i * 8..i * 8 + 8].copy_from_slice(&b[8..]);
+            }
+        }
+        let mut out = a.to_vec();
+        out.extend_from_slice(&r);
+        Ok(out)
+    }
+
+    /// RFC 3394 §2.2.2 inverse W: the recovered initial value and blocks.
+    fn kw_w_inverse(key: &KeyHandle, c: &[u8]) -> HsmResult<([u8; 8], Zeroizing<Vec<u8>>)> {
+        let n = c.len() / 8 - 1;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&c[..8]);
+        let mut r = Zeroizing::new(c[8..].to_vec());
+        let mut b = Zeroizing::new([0u8; 16]);
+        for j in (0..6).rev() {
+            for i in (0..n).rev() {
+                let t = ((n * j + i + 1) as u64).to_be_bytes();
+                for k in 0..8 {
+                    b[k] = a[k] ^ t[k];
+                }
+                b[8..].copy_from_slice(&r[i * 8..i * 8 + 8]);
+                ecb_block(key, &mut b, false)?;
+                a.copy_from_slice(&b[..8]);
+                r[i * 8..i * 8 + 8].copy_from_slice(&b[8..]);
+            }
+        }
+        Ok((a, r))
+    }
+
+    /// AES key wrap on CNG's AES-ECB: RFC 3394, or RFC 5649 when `padded`.
     fn aes_key_wrap_impl(
         backend: &CngBackend,
         wrapping_key: &[u8],
         key_to_wrap: &[u8],
+        padded: bool,
     ) -> HsmResult<Vec<u8>> {
-        if wrapping_key.len() != 16 && wrapping_key.len() != 24 && wrapping_key.len() != 32 {
-            return Err(HsmError::KeySizeRange);
+        let key = ecb_key(backend, wrapping_key)?;
+        if !padded {
+            if key_to_wrap.len() < 16 || key_to_wrap.len() % 8 != 0 {
+                return Err(HsmError::DataLenRange);
+            }
+            return kw_w(&key, KW_IV, key_to_wrap);
         }
-        if key_to_wrap.len() < 16 || key_to_wrap.len() % 8 != 0 {
+        let mli = u32::try_from(key_to_wrap.len()).map_err(|_| HsmError::DataLenRange)?;
+        if mli == 0 {
             return Err(HsmError::DataLenRange);
         }
-
-        // Open AES with no chaining-mode property — CNG's default for the
-        // AES algorithm provider is sufficient for the BCryptEncrypt
-        // key-wrap path used below. The cache key folds the absent
-        // chain-mode pointer to `0`, keeping this slot distinct from
-        // AES-CBC / AES-GCM / AES-ECB handles.
-        let alg = backend.alg_for(BCRYPT_AES_ALGORITHM, 0, None)?;
-        let key = create_symmetric_key(&alg, wrapping_key)?;
-
-        let output_len = key_to_wrap.len() + AES_KW_OVERHEAD;
-        let mut output = vec![0u8; output_len];
-        let mut result_len = 0u32;
-
-        // SAFETY: key is a valid AES key. key_to_wrap and output are valid buffers.
-        // We pass no IV (null, 0) to use the default AES-KW IV (0xA6A6A6A6A6A6A6A6).
-        let status = unsafe {
-            BCryptEncrypt(
-                key.as_raw(),
-                key_to_wrap.as_ptr() as *mut u8,
-                key_to_wrap.len() as u32,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-                output.as_mut_ptr(),
-                output.len() as u32,
-                &mut result_len,
-                0,
-            )
-        };
-        if status != STATUS_SUCCESS {
-            return Err(ntstatus_to_hsm_error(status));
+        let mut aiv = [0u8; 8];
+        aiv[..4].copy_from_slice(&KWP_PREFIX);
+        aiv[4..].copy_from_slice(&mli.to_be_bytes());
+        let mut p = Zeroizing::new(key_to_wrap.to_vec());
+        p.resize(key_to_wrap.len().div_ceil(8) * 8, 0);
+        if p.len() == 8 {
+            // RFC 5649 §4.1: a single block is encrypted directly.
+            let mut b = Zeroizing::new([0u8; 16]);
+            b[..8].copy_from_slice(&aiv);
+            b[8..].copy_from_slice(&p);
+            ecb_block(&key, &mut b, true)?;
+            return Ok(b.to_vec());
         }
-        output.truncate(result_len as usize);
-        Ok(output)
+        kw_w(&key, aiv, &p)
     }
 
+    /// Inverse of [`aes_key_wrap_impl`] with the same `padded`; any integrity
+    /// failure is `EncryptedDataInvalid`.
     fn aes_key_unwrap_impl(
         backend: &CngBackend,
         wrapping_key: &[u8],
         wrapped_key: &[u8],
-    ) -> HsmResult<Vec<u8>> {
-        if wrapping_key.len() != 16 && wrapping_key.len() != 24 && wrapping_key.len() != 32 {
-            return Err(HsmError::KeySizeRange);
-        }
-        if wrapped_key.len() < 24 || wrapped_key.len() % 8 != 0 {
+        padded: bool,
+    ) -> HsmResult<Zeroizing<Vec<u8>>> {
+        use subtle::ConstantTimeEq;
+        let key = ecb_key(backend, wrapping_key)?;
+        let min = if padded { 16 } else { 24 };
+        if wrapped_key.len() < min || wrapped_key.len() % 8 != 0 {
             return Err(HsmError::EncryptedDataInvalid);
         }
-
-        // See `aes_key_wrap_impl` for the cache-key rationale on
-        // chain_mode=None.
-        let alg = backend.alg_for(BCRYPT_AES_ALGORITHM, 0, None)?;
-        let key = create_symmetric_key(&alg, wrapping_key)?;
-
-        let output_len = wrapped_key.len() - AES_KW_OVERHEAD;
-        let mut output = vec![0u8; output_len];
-        let mut result_len = 0u32;
-
-        // SAFETY: key is a valid AES key. wrapped_key and output are valid buffers.
-        let status = unsafe {
-            BCryptDecrypt(
-                key.as_raw(),
-                wrapped_key.as_ptr() as *mut u8,
-                wrapped_key.len() as u32,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-                output.as_mut_ptr(),
-                output.len() as u32,
-                &mut result_len,
-                0,
-            )
+        let (a, r) = if wrapped_key.len() == 16 {
+            let mut b = Zeroizing::new([0u8; 16]);
+            b.copy_from_slice(wrapped_key);
+            ecb_block(&key, &mut b, false)?;
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&b[..8]);
+            (a, Zeroizing::new(b[8..].to_vec()))
+        } else {
+            kw_w_inverse(&key, wrapped_key)?
         };
-        if status != STATUS_SUCCESS {
-            return Err(ntstatus_to_hsm_error(status));
+        if !padded {
+            if !bool::from(a.ct_eq(&KW_IV)) {
+                return Err(HsmError::EncryptedDataInvalid);
+            }
+            return Ok(r);
         }
-        output.truncate(result_len as usize);
-        Ok(output)
+        // RFC 5649 §3: prefix, 8(n-1) < MLI <= 8n, and zero padding.
+        let mli = u32::from_be_bytes([a[4], a[5], a[6], a[7]]) as usize;
+        let prefix_ok = bool::from(a[..4].ct_eq(&KWP_PREFIX));
+        if !prefix_ok || mli == 0 || mli > r.len() || mli + 8 <= r.len() {
+            return Err(HsmError::EncryptedDataInvalid);
+        }
+        let pad_ok = r[mli..].iter().fold(0u8, |acc, &x| acc | x) == 0;
+        if !pad_ok {
+            return Err(HsmError::EncryptedDataInvalid);
+        }
+        let mut r = r;
+        r.truncate(mli);
+        Ok(r)
     }
 
     // ========================================================================
@@ -3657,14 +3646,14 @@ mod cng_impl {
             &self,
             public_key_sec1: &[u8],
             data: &[u8],
-            signature_der: &[u8],
+            signature: &[u8],
         ) -> HsmResult<bool> {
             ecdsa_verify_impl(
                 self,
                 BCRYPT_ECDSA_P256_ALGORITHM,
                 public_key_sec1,
                 data,
-                signature_der,
+                signature,
                 32,
                 BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
             )
@@ -3686,14 +3675,14 @@ mod cng_impl {
             &self,
             public_key_sec1: &[u8],
             data: &[u8],
-            signature_der: &[u8],
+            signature: &[u8],
         ) -> HsmResult<bool> {
             ecdsa_verify_impl(
                 self,
                 BCRYPT_ECDSA_P384_ALGORITHM,
                 public_key_sec1,
                 data,
-                signature_der,
+                signature,
                 48,
                 BCRYPT_ECDSA_PUBLIC_P384_MAGIC,
             )
@@ -3814,14 +3803,14 @@ mod cng_impl {
             &self,
             public_key_sec1: &[u8],
             digest: &[u8],
-            signature_der: &[u8],
+            signature: &[u8],
         ) -> HsmResult<bool> {
             ecdsa_verify_prehashed_impl(
                 self,
                 BCRYPT_ECDSA_P256_ALGORITHM,
                 public_key_sec1,
                 digest,
-                signature_der,
+                signature,
                 32,
                 BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
             )
@@ -3850,14 +3839,14 @@ mod cng_impl {
             &self,
             public_key_sec1: &[u8],
             digest: &[u8],
-            signature_der: &[u8],
+            signature: &[u8],
         ) -> HsmResult<bool> {
             ecdsa_verify_prehashed_impl(
                 self,
                 BCRYPT_ECDSA_P384_ALGORITHM,
                 public_key_sec1,
                 digest,
-                signature_der,
+                signature,
                 48,
                 BCRYPT_ECDSA_PUBLIC_P384_MAGIC,
             )
@@ -3903,9 +3892,10 @@ mod cng_impl {
             public_exponent: &[u8],
             plaintext: &[u8],
             hash_alg: OaepHash,
+            label: &[u8],
         ) -> HsmResult<Vec<u8>> {
             self.enforce_fips_post_gate()?;
-            rsa_oaep_encrypt_impl(self, modulus, public_exponent, plaintext, hash_alg)
+            rsa_oaep_encrypt_impl(self, modulus, public_exponent, plaintext, hash_alg, label)
         }
 
         fn rsa_oaep_decrypt(
@@ -3913,9 +3903,10 @@ mod cng_impl {
             private_key_der: &[u8],
             ciphertext: &[u8],
             hash_alg: OaepHash,
+            label: &[u8],
         ) -> HsmResult<Vec<u8>> {
             self.enforce_fips_post_gate()?;
-            rsa_oaep_decrypt_impl(self, private_key_der, ciphertext, hash_alg)
+            rsa_oaep_decrypt_impl(self, private_key_der, ciphertext, hash_alg, label)
         }
 
         // ====================================================================
@@ -4029,7 +4020,7 @@ mod cng_impl {
         // Key wrap/unwrap
         // ====================================================================
 
-        /// AES key wrap (RFC 3394). Gated behind FIPS POST — the wrap
+        /// AES key wrap (RFC 3394, or RFC 5649 when `padded`). Gated behind FIPS POST — the wrap
         /// operation is the export half of the secure-key-transport
         /// boundary and must not run before the certified KAT suite has
         /// passed.
@@ -4040,10 +4031,10 @@ mod cng_impl {
             _fips_mode: bool,
         ) -> HsmResult<Vec<u8>> {
             self.enforce_fips_post_gate()?;
-            aes_key_wrap_impl(self, wrapping_key, key_to_wrap)
+            aes_key_wrap_impl(self, wrapping_key, key_to_wrap, false)
         }
 
-        /// AES key unwrap (RFC 3394). Gated behind FIPS POST so the
+        /// AES key unwrap (RFC 3394, or RFC 5649 when `padded`). Gated behind FIPS POST so the
         /// import-half of secure key transport cannot run before the
         /// certified KAT suite has passed.
         fn aes_key_unwrap(
@@ -4053,7 +4044,7 @@ mod cng_impl {
             _fips_mode: bool,
         ) -> HsmResult<Vec<u8>> {
             self.enforce_fips_post_gate()?;
-            aes_key_unwrap_impl(self, wrapping_key, wrapped_key)
+            aes_key_unwrap_impl(self, wrapping_key, wrapped_key, false).map(|k| k.to_vec())
         }
 
         // ====================================================================
@@ -4102,6 +4093,183 @@ mod cng_impl {
                 BCRYPT_ECDH_PUBLIC_P384_MAGIC,
                 okm_len,
             )
+        }
+
+        fn ecdsa_p521_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
+            self.enforce_fips_post_gate()?;
+            ecdsa_sign_impl(
+                self,
+                BCRYPT_ECDSA_P521_ALGORITHM,
+                private_key_bytes,
+                data,
+                66,
+                BCRYPT_ECDSA_PRIVATE_P521_MAGIC,
+            )
+        }
+
+        fn ecdsa_p521_verify(
+            &self,
+            public_key_sec1: &[u8],
+            data: &[u8],
+            signature: &[u8],
+        ) -> HsmResult<bool> {
+            ecdsa_verify_impl(
+                self,
+                BCRYPT_ECDSA_P521_ALGORITHM,
+                public_key_sec1,
+                data,
+                signature,
+                66,
+                BCRYPT_ECDSA_PUBLIC_P521_MAGIC,
+            )
+        }
+
+        fn ecdsa_p521_sign_prehashed(
+            &self,
+            private_key_bytes: &[u8],
+            digest: &[u8],
+        ) -> HsmResult<Vec<u8>> {
+            self.enforce_fips_post_gate()?;
+            ecdsa_sign_prehashed_impl(
+                self,
+                BCRYPT_ECDSA_P521_ALGORITHM,
+                private_key_bytes,
+                digest,
+                66,
+                BCRYPT_ECDSA_PRIVATE_P521_MAGIC,
+            )
+        }
+
+        fn ecdsa_p521_verify_prehashed(
+            &self,
+            public_key_sec1: &[u8],
+            digest: &[u8],
+            signature: &[u8],
+        ) -> HsmResult<bool> {
+            ecdsa_verify_prehashed_impl(
+                self,
+                BCRYPT_ECDSA_P521_ALGORITHM,
+                public_key_sec1,
+                digest,
+                signature,
+                66,
+                BCRYPT_ECDSA_PUBLIC_P521_MAGIC,
+            )
+        }
+
+        fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+            self.enforce_fips_post_gate()?;
+            generate_ec_key_pair_impl(self, BCRYPT_ECDSA_P521_ALGORITHM, 66)
+        }
+
+        fn aes_256_gcm_encrypt_with_iv(
+            &self,
+            key: &[u8],
+            iv: &[u8],
+            aad: &[u8],
+            plaintext: &[u8],
+        ) -> HsmResult<Vec<u8>> {
+            self.enforce_fips_post_gate()?;
+            aes_gcm_seal(self, key, iv, aad, plaintext)
+        }
+
+        fn aes_256_gcm_decrypt_with_iv(
+            &self,
+            key: &[u8],
+            iv: &[u8],
+            aad: &[u8],
+            data: &[u8],
+        ) -> HsmResult<Vec<u8>> {
+            self.enforce_fips_post_gate()?;
+            aes_gcm_open(self, key, iv, aad, data)
+        }
+
+        fn ecdh_p521(
+            &self,
+            private_key_bytes: &[u8],
+            peer_public_key_sec1: &[u8],
+            okm_len: Option<usize>,
+        ) -> HsmResult<RawKeyMaterial> {
+            self.enforce_fips_post_gate()?;
+            ecdh_impl(
+                self,
+                BCRYPT_ECDH_P521_ALGORITHM,
+                private_key_bytes,
+                peer_public_key_sec1,
+                66,
+                BCRYPT_ECDH_PRIVATE_P521_MAGIC,
+                BCRYPT_ECDH_PUBLIC_P521_MAGIC,
+                okm_len,
+            )
+        }
+
+        fn ecdh_p256_shared_secret(
+            &self,
+            private_key_bytes: &[u8],
+            peer_public_key_sec1: &[u8],
+        ) -> HsmResult<RawKeyMaterial> {
+            self.ecdh_z(
+                BCRYPT_ECDH_P256_ALGORITHM,
+                private_key_bytes,
+                peer_public_key_sec1,
+                32,
+                BCRYPT_ECDH_PRIVATE_P256_MAGIC,
+                BCRYPT_ECDH_PUBLIC_P256_MAGIC,
+            )
+        }
+
+        fn ecdh_p384_shared_secret(
+            &self,
+            private_key_bytes: &[u8],
+            peer_public_key_sec1: &[u8],
+        ) -> HsmResult<RawKeyMaterial> {
+            self.ecdh_z(
+                BCRYPT_ECDH_P384_ALGORITHM,
+                private_key_bytes,
+                peer_public_key_sec1,
+                48,
+                BCRYPT_ECDH_PRIVATE_P384_MAGIC,
+                BCRYPT_ECDH_PUBLIC_P384_MAGIC,
+            )
+        }
+
+        fn ecdh_p521_shared_secret(
+            &self,
+            private_key_bytes: &[u8],
+            peer_public_key_sec1: &[u8],
+        ) -> HsmResult<RawKeyMaterial> {
+            self.ecdh_z(
+                BCRYPT_ECDH_P521_ALGORITHM,
+                private_key_bytes,
+                peer_public_key_sec1,
+                66,
+                BCRYPT_ECDH_PRIVATE_P521_MAGIC,
+                BCRYPT_ECDH_PUBLIC_P521_MAGIC,
+            )
+        }
+    }
+
+    impl CngBackend {
+        fn ecdh_z(
+            &self,
+            alg_id: *const u16,
+            private_key_bytes: &[u8],
+            peer_public_key_sec1: &[u8],
+            curve_size: usize,
+            private_magic: u32,
+            public_magic: u32,
+        ) -> HsmResult<RawKeyMaterial> {
+            self.enforce_fips_post_gate()?;
+            let (z, _) = ecdh_secret(
+                self,
+                alg_id,
+                private_key_bytes,
+                peer_public_key_sec1,
+                curve_size,
+                private_magic,
+                public_magic,
+            )?;
+            Ok(RawKeyMaterial::new(z.to_vec()))
         }
     }
 } // mod cng_impl
@@ -4316,11 +4484,18 @@ mod tests {
     }
 
     #[test]
-    fn aes_256_gcm_rejects_short_key() {
-        // The CNG backend only supports AES-256; smaller keys are rejected
-        // at the API boundary so the FIPS disposition is unambiguous.
+    fn aes_gcm_takes_aes_key_sizes_only() {
+        // Core 0.12 runs AES-GCM under 128-, 192- and 256-bit keys, all
+        // FIPS-approved (SP 800-38D); anything else is refused up front.
         let backend = CngBackend::new(false);
-        let err = backend.aes_256_gcm_encrypt(&[0u8; 16], b"pt").unwrap_err();
+        for len in [16, 24, 32] {
+            let ct = backend.aes_256_gcm_encrypt(&vec![1u8; len], b"pt").unwrap();
+            assert_eq!(
+                backend.aes_256_gcm_decrypt(&vec![1u8; len], &ct).unwrap(),
+                b"pt"
+            );
+        }
+        let err = backend.aes_256_gcm_encrypt(&[0u8; 20], b"pt").unwrap_err();
         assert!(matches!(err, HsmError::KeySizeRange));
     }
 
@@ -4636,6 +4811,7 @@ mod tests {
                 &pub_exp,
                 plaintext,
                 craton_hsm::crypto::sign::OaepHash::Sha256,
+                b"",
             )
             .unwrap();
         assert!(!ciphertext.is_empty());
@@ -4645,6 +4821,7 @@ mod tests {
                 priv_key.as_bytes(),
                 &ciphertext,
                 craton_hsm::crypto::sign::OaepHash::Sha256,
+                b"",
             )
             .unwrap();
         assert_eq!(decrypted, plaintext);

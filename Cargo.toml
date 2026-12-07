@@ -54,14 +54,7 @@ categories = ["cryptography", "hardware-support", "authentication"]
 # `[patch.crates-io]` entry in `.cargo/config.toml` (gitignored) rather than
 # editing this manifest, so the resulting Cargo.lock that is committed is
 # always reproducible from crates.io.
-craton-hsm = { version = "=0.11.3", package = "craton-hsm" }
-# NOTE on `ml-dsa`: `craton-hsm` 0.9.2 imports the `KeyGen` trait
-# (`MlDsa44::key_gen`, `from_seed`) that ml-dsa 0.1.0-rc.9 still exposes,
-# but the 0.1.0 final release dropped — only `SigningKey::from_seed`
-# remains. Cargo's resolver would otherwise pick the final via
-# `^0.1.0-rc.7`, so `Cargo.lock` is pinned to `0.1.0-rc.9`. Do NOT
-# run `cargo update -p ml-dsa` without confirming `craton-hsm` has been
-# republished against the post-final API.
+craton-hsm = { version = "=0.11.5", package = "craton-hsm" }
 aws-lc-rs = { version = "=1.16.2", features = ["fips"] }
 sha2 = "=0.10.9"
 serde = { version = "=1.0.225", features = ["derive"] }
