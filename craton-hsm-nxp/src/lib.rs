@@ -396,6 +396,7 @@ impl CryptoBackend for NxpHseBackend {
         _public_exponent: &[u8],
         _plaintext: &[u8],
         _hash_alg: OaepHash,
+        _label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         Err(HsmError::FunctionNotSupported)
     }
@@ -404,6 +405,7 @@ impl CryptoBackend for NxpHseBackend {
         _private_key_der: &[u8],
         _ciphertext: &[u8],
         _hash_alg: OaepHash,
+        _label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         Err(HsmError::FunctionNotSupported)
     }
@@ -471,6 +473,93 @@ impl CryptoBackend for NxpHseBackend {
         _private_key_bytes: &[u8],
         _peer_public_key_sec1: &[u8],
         _okm_len: Option<usize>,
+    ) -> HsmResult<RawKeyMaterial> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdsa_p521_sign(&self, _private_key_bytes: &[u8], _data: &[u8]) -> HsmResult<Vec<u8>> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdsa_p521_verify(
+        &self,
+        _public_key_sec1: &[u8],
+        _data: &[u8],
+        _signature: &[u8],
+    ) -> HsmResult<bool> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdsa_p521_sign_prehashed(
+        &self,
+        _private_key_bytes: &[u8],
+        _digest: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdsa_p521_verify_prehashed(
+        &self,
+        _public_key_sec1: &[u8],
+        _digest: &[u8],
+        _signature: &[u8],
+    ) -> HsmResult<bool> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn aes_256_gcm_encrypt_with_iv(
+        &self,
+        _key: &[u8],
+        _iv: &[u8],
+        _aad: &[u8],
+        _plaintext: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn aes_256_gcm_decrypt_with_iv(
+        &self,
+        _key: &[u8],
+        _iv: &[u8],
+        _aad: &[u8],
+        _data: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdh_p521(
+        &self,
+        _private_key_bytes: &[u8],
+        _peer_public_key_sec1: &[u8],
+        _okm_len: Option<usize>,
+    ) -> HsmResult<RawKeyMaterial> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdh_p256_shared_secret(
+        &self,
+        _private_key_bytes: &[u8],
+        _peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdh_p384_shared_secret(
+        &self,
+        _private_key_bytes: &[u8],
+        _peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        Err(HsmError::FunctionNotSupported)
+    }
+
+    fn ecdh_p521_shared_secret(
+        &self,
+        _private_key_bytes: &[u8],
+        _peer_public_key_sec1: &[u8],
     ) -> HsmResult<RawKeyMaterial> {
         Err(HsmError::FunctionNotSupported)
     }
@@ -1156,6 +1245,7 @@ mod hw_impl {
             _public_exponent: &[u8],
             _plaintext: &[u8],
             _hash_alg: OaepHash,
+            _label: &[u8],
         ) -> HsmResult<Vec<u8>> {
             Err(HsmError::FunctionNotSupported)
         }
@@ -1164,6 +1254,7 @@ mod hw_impl {
             _private_key_der: &[u8],
             _ciphertext: &[u8],
             _hash_alg: OaepHash,
+            _label: &[u8],
         ) -> HsmResult<Vec<u8>> {
             Err(HsmError::FunctionNotSupported)
         }
@@ -1235,6 +1326,93 @@ mod hw_impl {
             _private_key_bytes: &[u8],
             _peer_public_key_sec1: &[u8],
             _okm_len: Option<usize>,
+        ) -> HsmResult<RawKeyMaterial> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdsa_p521_sign(&self, _private_key_bytes: &[u8], _data: &[u8]) -> HsmResult<Vec<u8>> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdsa_p521_verify(
+            &self,
+            _public_key_sec1: &[u8],
+            _data: &[u8],
+            _signature: &[u8],
+        ) -> HsmResult<bool> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdsa_p521_sign_prehashed(
+            &self,
+            _private_key_bytes: &[u8],
+            _digest: &[u8],
+        ) -> HsmResult<Vec<u8>> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdsa_p521_verify_prehashed(
+            &self,
+            _public_key_sec1: &[u8],
+            _digest: &[u8],
+            _signature: &[u8],
+        ) -> HsmResult<bool> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn aes_256_gcm_encrypt_with_iv(
+            &self,
+            _key: &[u8],
+            _iv: &[u8],
+            _aad: &[u8],
+            _plaintext: &[u8],
+        ) -> HsmResult<Vec<u8>> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn aes_256_gcm_decrypt_with_iv(
+            &self,
+            _key: &[u8],
+            _iv: &[u8],
+            _aad: &[u8],
+            _data: &[u8],
+        ) -> HsmResult<Vec<u8>> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdh_p521(
+            &self,
+            _private_key_bytes: &[u8],
+            _peer_public_key_sec1: &[u8],
+            _okm_len: Option<usize>,
+        ) -> HsmResult<RawKeyMaterial> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdh_p256_shared_secret(
+            &self,
+            _private_key_bytes: &[u8],
+            _peer_public_key_sec1: &[u8],
+        ) -> HsmResult<RawKeyMaterial> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdh_p384_shared_secret(
+            &self,
+            _private_key_bytes: &[u8],
+            _peer_public_key_sec1: &[u8],
+        ) -> HsmResult<RawKeyMaterial> {
+            Err(HsmError::FunctionNotSupported)
+        }
+
+        fn ecdh_p521_shared_secret(
+            &self,
+            _private_key_bytes: &[u8],
+            _peer_public_key_sec1: &[u8],
         ) -> HsmResult<RawKeyMaterial> {
             Err(HsmError::FunctionNotSupported)
         }

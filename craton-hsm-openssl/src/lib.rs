@@ -86,6 +86,10 @@ use craton_hsm::crypto::backend::CryptoBackend;
 use craton_hsm::crypto::digest::DigestAccumulator;
 use craton_hsm::crypto::sign::{HashAlg, OaepHash};
 use craton_hsm::error::{HsmError, HsmResult};
+// DER-encoded named-curve OIDs (RFC 5480 §2.1.1.1); core 0.11.5 does not export them.
+const EC_PARAMS_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const EC_PARAMS_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+const EC_PARAMS_P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
 use craton_hsm::pkcs11_abi::types::CK_MECHANISM_TYPE;
 use craton_hsm::store::key_material::RawKeyMaterial;
 
@@ -119,22 +123,6 @@ const GCM_COUNTER_MAP_SOFT_CAP: usize = 1_000_000;
 /// address-space and OOM-killer policies. Operators with legitimate need
 /// for larger ciphertexts must chunk above this layer.
 const AES_GCM_MAX_MESSAGE_BYTES: usize = 1 << 30; // 1 GiB
-
-/// Maximum HKDF output length for SHA-256 (255 × HashLen, per RFC 5869
-/// §2.3). This backend derives every ECDH key with HKDF-SHA256 — identical
-/// to `craton-hsm-core::crypto::derive` and to the awslc backend — so a
-/// single constant suffices. If a new derivation path ever uses a different
-/// hash, gate the bound on that hash's digest length instead of re-using
-/// `MAX_OKM_LEN`.
-const MAX_OKM_LEN: usize = 255 * 32;
-
-/// Fixed salt for HKDF extraction — must match `craton-hsm-core::crypto::derive` exactly.
-const HKDF_SALT: &[u8] = b"CratonHSM-ECDH-HKDF-Salt-v1";
-
-// OID 1.2.840.10045.3.1.7 (P-256 / prime256v1) DER-encoded — RFC 5480 §2.1.1.1.
-const P256_OID: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-// OID 1.3.132.0.34 (P-384 / secp384r1) DER-encoded — RFC 5480 §2.1.1.1.
-const P384_OID: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
 
 // ---------------------------------------------------------------------------
 // AES-GCM nonce-reuse safeguard
@@ -736,21 +724,6 @@ fn ec_pub_key(nid: Nid, public_key_sec1: &[u8]) -> HsmResult<PKey<openssl::pkey:
     PKey::from_ec_key(ec_key).map_err(|_| HsmError::KeyHandleInvalid)
 }
 
-/// Compute the uncompressed SEC1 public key from an EC private key scalar.
-#[must_use = "the SEC1 public key must be consumed"]
-fn ec_public_from_private(nid: Nid, private_key_bytes: &[u8]) -> HsmResult<Vec<u8>> {
-    let group = EcGroup::from_curve_name(nid).map_err(|_| HsmError::GeneralError)?;
-    let bn = BigNum::from_slice(private_key_bytes).map_err(|_| HsmError::ArgumentsBad)?;
-    let mut ctx = BigNumContext::new().map_err(|_| HsmError::GeneralError)?;
-    let mut pub_point = EcPoint::new(&group).map_err(|_| HsmError::GeneralError)?;
-    pub_point
-        .mul_generator(&group, &bn, &mut ctx)
-        .map_err(|_| HsmError::KeyHandleInvalid)?;
-    pub_point
-        .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
-        .map_err(|_| HsmError::GeneralError)
-}
-
 /// Interpret an openssl `Verifier::verify*` / `PkeyCtx::verify` / `EcdsaSig::verify`
 /// result.
 ///
@@ -877,20 +850,12 @@ enum AesMode {
 // ECDH helper
 // ---------------------------------------------------------------------------
 
-/// Perform ECDH + HKDF-SHA256 key derivation for a given curve.
-fn ecdh_derive(
+/// Raw ECDH shared secret `Z` and our uncompressed SEC1 public key.
+fn ecdh_z(
     nid: Nid,
-    curve_oid: &[u8],
-    default_okm: usize,
     private_key_bytes: &[u8],
     peer_public_key_sec1: &[u8],
-    okm_len: Option<usize>,
-) -> HsmResult<RawKeyMaterial> {
-    let derived_len = okm_len.unwrap_or(default_okm);
-    if derived_len == 0 || derived_len > MAX_OKM_LEN {
-        return Err(HsmError::KeySizeRange);
-    }
-
+) -> HsmResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
     // Perf: compute the EcKey + group + ctx exactly once and reuse them for
     // (a) the EVP_PKEY_derive call and (b) extracting our SEC1 public key,
     // instead of running mul_generator twice.
@@ -906,51 +871,162 @@ fn ecdh_derive(
     let priv_pkey = PKey::from_ec_key(ec_key).map_err(|_| HsmError::KeyHandleInvalid)?;
     let pub_pkey = ec_pub_key(nid, peer_public_key_sec1)?;
 
-    // Compute the raw ECDH shared secret via OpenSSL EVP_PKEY_derive. Wrap
-    // in `Zeroizing` so the shared secret bytes are scrubbed on drop.
     let mut deriver =
         openssl::derive::Deriver::new(&priv_pkey).map_err(|_| HsmError::GeneralError)?;
     deriver
         .set_peer(&pub_pkey)
         .map_err(|_| HsmError::GeneralError)?;
-    let shared_secret = Zeroizing::new(
+    let z = Zeroizing::new(
         deriver
             .derive_to_vec()
             .map_err(|_| HsmError::GeneralError)?,
     );
+    let our_public = pub_point
+        .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
+        .map_err(|_| HsmError::GeneralError)?;
+    Ok((z, our_public))
+}
 
-    // Build context-enriched HKDF info (must match craton-hsm-core::crypto::derive exactly).
-    // Reuse the already-computed pub_point — saves a second mul_generator.
-    let our_pub_bytes = Zeroizing::new(
-        pub_point
-            .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
-            .map_err(|_| HsmError::GeneralError)?,
-    );
-    let mut info =
-        Vec::with_capacity(curve_oid.len() + 4 + our_pub_bytes.len() + peer_public_key_sec1.len());
+/// ECDH followed by HKDF-SHA256 with the same salt and info layout as
+/// core 0.11.5's `crypto::derive::ecdh_p*`.
+fn ecdh_derive(
+    nid: Nid,
+    curve_oid: &[u8],
+    default_okm: usize,
+    private_key_bytes: &[u8],
+    peer_public_key_sec1: &[u8],
+    okm_len: Option<usize>,
+) -> HsmResult<RawKeyMaterial> {
+    let derived_len = okm_len.unwrap_or(default_okm);
+    if derived_len == 0 || derived_len > 255 * 32 {
+        return Err(HsmError::KeySizeRange);
+    }
+    let (z, our_public) = ecdh_z(nid, private_key_bytes, peer_public_key_sec1)?;
+    let mut info = Vec::with_capacity(curve_oid.len() + 4 + 2 * our_public.len());
     info.extend_from_slice(curve_oid);
     info.extend_from_slice(&(derived_len as u32).to_be_bytes());
-    info.extend_from_slice(our_pub_bytes.as_slice());
+    info.extend_from_slice(&our_public);
     info.extend_from_slice(peer_public_key_sec1);
-
-    // HKDF-SHA256 — reuse the RustCrypto HKDF implementation for exact
-    // compatibility with `craton-hsm-core::crypto::derive`.
     let mut okm = Zeroizing::new(vec![0u8; derived_len]);
-    {
-        use hkdf::Hkdf;
-        use sha2::Sha256;
-        let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), shared_secret.as_slice());
-        hk.expand(&info, okm.as_mut_slice())
-            .map_err(|_| HsmError::GeneralError)?;
-    }
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(b"CratonHSM-ECDH-HKDF-Salt-v1"), &z)
+        .expand(&info, &mut okm)
+        .map_err(|_| HsmError::GeneralError)?;
+    Ok(RawKeyMaterial::new(okm.to_vec()))
+}
 
-    // RawKeyMaterial owns its bytes and zeroizes on drop. The intermediate
-    // `to_vec()` is wrapped in `Zeroizing` so that on any early-return path
-    // between here and the final `RawKeyMaterial::new` the buffer is
-    // scrubbed; on the happy path the bytes are copied into RawKeyMaterial
-    // (itself zeroizing) and the original `Zeroizing` wrapper scrubs.
-    let cloned: Zeroizing<Vec<u8>> = Zeroizing::new(okm.as_slice().to_vec());
-    Ok(RawKeyMaterial::new(cloned.as_slice().to_vec()))
+/// Raw ECDH shared secret `Z`, with no KDF applied.
+fn ecdh_shared_secret(
+    nid: Nid,
+    private_key_bytes: &[u8],
+    peer_public_key_sec1: &[u8],
+) -> HsmResult<RawKeyMaterial> {
+    let (z, _) = ecdh_z(nid, private_key_bytes, peer_public_key_sec1)?;
+    Ok(RawKeyMaterial::new(z.to_vec()))
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA helpers: signatures are raw r || s, each `field_len` bytes
+// (PKCS#11 v3.2 §2.3.1), not DER.
+// ---------------------------------------------------------------------------
+
+fn ecdsa_sign_digest(
+    nid: Nid,
+    field_len: usize,
+    private_key_bytes: &[u8],
+    digest: &[u8],
+) -> HsmResult<Vec<u8>> {
+    enforce_fips_post_gate()?;
+    let pkey = ec_priv_key(nid, private_key_bytes)?;
+    let ec_key = pkey.ec_key().map_err(|_| HsmError::KeyHandleInvalid)?;
+    let sig =
+        openssl::ecdsa::EcdsaSig::sign(digest, &ec_key).map_err(|_| HsmError::GeneralError)?;
+    let pad = field_len as i32;
+    let mut out = sig
+        .r()
+        .to_vec_padded(pad)
+        .map_err(|_| HsmError::GeneralError)?;
+    out.extend(
+        sig.s()
+            .to_vec_padded(pad)
+            .map_err(|_| HsmError::GeneralError)?,
+    );
+    Ok(out)
+}
+
+/// No FIPS POST gate: public-key verification (see
+/// [`CryptoBackend::rsa_pkcs1v15_verify`] for the SP 800-140Brev1 §4.A rationale).
+fn ecdsa_verify_digest(
+    nid: Nid,
+    field_len: usize,
+    public_key_sec1: &[u8],
+    digest: &[u8],
+    signature: &[u8],
+) -> HsmResult<bool> {
+    if signature.len() != 2 * field_len {
+        return Ok(false);
+    }
+    let pkey = ec_pub_key(nid, public_key_sec1)?;
+    let ec_key = pkey.ec_key().map_err(|_| HsmError::KeyHandleInvalid)?;
+    let (r, s) = signature.split_at(field_len);
+    let r = BigNum::from_slice(r).map_err(|_| HsmError::GeneralError)?;
+    let s = BigNum::from_slice(s).map_err(|_| HsmError::GeneralError)?;
+    let sig = match openssl::ecdsa::EcdsaSig::from_private_components(r, s) {
+        Ok(sig) => sig,
+        Err(_) => return Ok(false),
+    };
+    interpret_verify_result(sig.verify(digest, &ec_key))
+}
+
+fn ecdsa_sign_message(
+    nid: Nid,
+    field_len: usize,
+    md: MessageDigest,
+    private_key_bytes: &[u8],
+    data: &[u8],
+) -> HsmResult<Vec<u8>> {
+    let digest = openssl::hash::hash(md, data).map_err(|_| HsmError::GeneralError)?;
+    ecdsa_sign_digest(nid, field_len, private_key_bytes, &digest)
+}
+
+fn ecdsa_verify_message(
+    nid: Nid,
+    field_len: usize,
+    md: MessageDigest,
+    public_key_sec1: &[u8],
+    data: &[u8],
+    signature: &[u8],
+) -> HsmResult<bool> {
+    let digest = openssl::hash::hash(md, data).map_err(|_| HsmError::GeneralError)?;
+    ecdsa_verify_digest(nid, field_len, public_key_sec1, &digest, signature)
+}
+
+/// Generate an EC key pair: (private scalar, `field_len` bytes; SEC1 uncompressed public key).
+fn generate_ec_key_pair(nid: Nid, field_len: i32) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+    let group = EcGroup::from_curve_name(nid).map_err(|_| HsmError::GeneralError)?;
+    let ec_key = EcKey::generate(&group).map_err(|_| HsmError::GeneralError)?;
+    let priv_bytes = ec_key
+        .private_key()
+        .to_vec_padded(field_len)
+        .map_err(|_| HsmError::GeneralError)?;
+    let mut ctx = BigNumContext::new().map_err(|_| HsmError::GeneralError)?;
+    let pub_bytes = ec_key
+        .public_key()
+        .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
+        .map_err(|_| HsmError::GeneralError)?;
+    Ok((RawKeyMaterial::new(priv_bytes), pub_bytes))
+}
+
+/// AES-GCM cipher for a 128/192/256-bit key, with the 96-bit IV `CK_GCM_PARAMS` uses.
+fn gcm_cipher(key: &[u8], iv: &[u8]) -> HsmResult<Cipher> {
+    if iv.len() != 12 {
+        return Err(HsmError::MechanismParamInvalid);
+    }
+    Ok(match key.len() {
+        16 => Cipher::aes_128_gcm(),
+        24 => Cipher::aes_192_gcm(),
+        32 => Cipher::aes_256_gcm(),
+        _ => return Err(HsmError::KeySizeRange),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,51 +1137,55 @@ impl CryptoBackend for OpenSslBackend {
     }
 
     fn ecdsa_p256_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
-        enforce_fips_post_gate()?;
-        let pkey = ec_priv_key(Nid::X9_62_PRIME256V1, private_key_bytes)?;
-        let mut signer =
-            Signer::new(MessageDigest::sha256(), &pkey).map_err(|_| HsmError::GeneralError)?;
-        signer
-            .sign_oneshot_to_vec(data)
-            .map_err(|_| HsmError::GeneralError)
+        let md = MessageDigest::sha256();
+        ecdsa_sign_message(Nid::X9_62_PRIME256V1, 32, md, private_key_bytes, data)
     }
 
-    /// No FIPS POST gate: public-key verification (see
-    /// [`rsa_pkcs1v15_verify`] for the SP 800-140Brev1 §4.A rationale).
     fn ecdsa_p256_verify(
         &self,
         public_key_sec1: &[u8],
         data: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
-        let pkey = ec_pub_key(Nid::X9_62_PRIME256V1, public_key_sec1)?;
-        let mut verifier =
-            Verifier::new(MessageDigest::sha256(), &pkey).map_err(|_| HsmError::GeneralError)?;
-        interpret_verify_result(verifier.verify_oneshot(signature_der, data))
+        let md = MessageDigest::sha256();
+        ecdsa_verify_message(
+            Nid::X9_62_PRIME256V1,
+            32,
+            md,
+            public_key_sec1,
+            data,
+            signature,
+        )
     }
 
     fn ecdsa_p384_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
-        enforce_fips_post_gate()?;
-        let pkey = ec_priv_key(Nid::SECP384R1, private_key_bytes)?;
-        let mut signer =
-            Signer::new(MessageDigest::sha384(), &pkey).map_err(|_| HsmError::GeneralError)?;
-        signer
-            .sign_oneshot_to_vec(data)
-            .map_err(|_| HsmError::GeneralError)
+        let md = MessageDigest::sha384();
+        ecdsa_sign_message(Nid::SECP384R1, 48, md, private_key_bytes, data)
     }
 
-    /// No FIPS POST gate: public-key verification (see
-    /// [`rsa_pkcs1v15_verify`] for the SP 800-140Brev1 §4.A rationale).
     fn ecdsa_p384_verify(
         &self,
         public_key_sec1: &[u8],
         data: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
-        let pkey = ec_pub_key(Nid::SECP384R1, public_key_sec1)?;
-        let mut verifier =
-            Verifier::new(MessageDigest::sha384(), &pkey).map_err(|_| HsmError::GeneralError)?;
-        interpret_verify_result(verifier.verify_oneshot(signature_der, data))
+        let md = MessageDigest::sha384();
+        ecdsa_verify_message(Nid::SECP384R1, 48, md, public_key_sec1, data, signature)
+    }
+
+    fn ecdsa_p521_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
+        let md = MessageDigest::sha512();
+        ecdsa_sign_message(Nid::SECP521R1, 66, md, private_key_bytes, data)
+    }
+
+    fn ecdsa_p521_verify(
+        &self,
+        public_key_sec1: &[u8],
+        data: &[u8],
+        signature: &[u8],
+    ) -> HsmResult<bool> {
+        let md = MessageDigest::sha512();
+        ecdsa_verify_message(Nid::SECP521R1, 66, md, public_key_sec1, data, signature)
     }
 
     fn ed25519_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -1268,29 +1348,22 @@ impl CryptoBackend for OpenSslBackend {
         private_key_bytes: &[u8],
         digest: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        enforce_fips_post_gate()?;
-        let pkey = ec_priv_key(Nid::X9_62_PRIME256V1, private_key_bytes)?;
-        let ec_key = pkey.ec_key().map_err(|_| HsmError::KeyHandleInvalid)?;
-        let sig =
-            openssl::ecdsa::EcdsaSig::sign(digest, &ec_key).map_err(|_| HsmError::GeneralError)?;
-        sig.to_der().map_err(|_| HsmError::GeneralError)
+        ecdsa_sign_digest(Nid::X9_62_PRIME256V1, 32, private_key_bytes, digest)
     }
 
-    /// No FIPS POST gate: public-key verification (see
-    /// [`rsa_pkcs1v15_verify`] for the SP 800-140Brev1 §4.A rationale).
     fn ecdsa_p256_verify_prehashed(
         &self,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
-        let pkey = ec_pub_key(Nid::X9_62_PRIME256V1, public_key_sec1)?;
-        let ec_key = pkey.ec_key().map_err(|_| HsmError::KeyHandleInvalid)?;
-        let sig = match openssl::ecdsa::EcdsaSig::from_der(signature_der) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
-        interpret_verify_result(sig.verify(digest, &ec_key))
+        ecdsa_verify_digest(
+            Nid::X9_62_PRIME256V1,
+            32,
+            public_key_sec1,
+            digest,
+            signature,
+        )
     }
 
     fn ecdsa_p384_sign_prehashed(
@@ -1298,29 +1371,33 @@ impl CryptoBackend for OpenSslBackend {
         private_key_bytes: &[u8],
         digest: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        enforce_fips_post_gate()?;
-        let pkey = ec_priv_key(Nid::SECP384R1, private_key_bytes)?;
-        let ec_key = pkey.ec_key().map_err(|_| HsmError::KeyHandleInvalid)?;
-        let sig =
-            openssl::ecdsa::EcdsaSig::sign(digest, &ec_key).map_err(|_| HsmError::GeneralError)?;
-        sig.to_der().map_err(|_| HsmError::GeneralError)
+        ecdsa_sign_digest(Nid::SECP384R1, 48, private_key_bytes, digest)
     }
 
-    /// No FIPS POST gate: public-key verification (see
-    /// [`rsa_pkcs1v15_verify`] for the SP 800-140Brev1 §4.A rationale).
     fn ecdsa_p384_verify_prehashed(
         &self,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
-        let pkey = ec_pub_key(Nid::SECP384R1, public_key_sec1)?;
-        let ec_key = pkey.ec_key().map_err(|_| HsmError::KeyHandleInvalid)?;
-        let sig = match openssl::ecdsa::EcdsaSig::from_der(signature_der) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
-        interpret_verify_result(sig.verify(digest, &ec_key))
+        ecdsa_verify_digest(Nid::SECP384R1, 48, public_key_sec1, digest, signature)
+    }
+
+    fn ecdsa_p521_sign_prehashed(
+        &self,
+        private_key_bytes: &[u8],
+        digest: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        ecdsa_sign_digest(Nid::SECP521R1, 66, private_key_bytes, digest)
+    }
+
+    fn ecdsa_p521_verify_prehashed(
+        &self,
+        public_key_sec1: &[u8],
+        digest: &[u8],
+        signature: &[u8],
+    ) -> HsmResult<bool> {
+        ecdsa_verify_digest(Nid::SECP521R1, 66, public_key_sec1, digest, signature)
     }
 
     // ========================================================================
@@ -1435,6 +1512,47 @@ impl CryptoBackend for OpenSslBackend {
         Ok(plain)
     }
 
+    /// The caller owns IV uniqueness (`CK_GCM_PARAMS`), so the random-nonce
+    /// usage counter does not apply here.
+    fn aes_256_gcm_encrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        enforce_fips_post_gate()?;
+        let cipher = gcm_cipher(key, iv)?;
+        if plaintext.len() > AES_GCM_MAX_MESSAGE_BYTES {
+            return Err(HsmError::DataLenRange);
+        }
+        let mut tag = [0u8; 16];
+        let mut out = symm::encrypt_aead(cipher, key, Some(iv), aad, plaintext, &mut tag)
+            .map_err(|_| HsmError::GeneralError)?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    fn aes_256_gcm_decrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        data: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        enforce_fips_post_gate()?;
+        let cipher = gcm_cipher(key, iv)?;
+        if data.len() < 16 {
+            return Err(HsmError::EncryptedDataInvalid);
+        }
+        if data.len() > AES_GCM_MAX_MESSAGE_BYTES {
+            return Err(HsmError::DataLenRange);
+        }
+        let (ciphertext, tag) = data.split_at(data.len() - 16);
+        symm::decrypt_aead(cipher, key, Some(iv), aad, ciphertext, tag)
+            .map_err(|_| HsmError::EncryptedDataInvalid)
+    }
+
     fn aes_cbc_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
         // AES-CBC is FIPS-approved (NIST SP 800-38A); gate on POST.
         enforce_fips_post_gate()?;
@@ -1479,6 +1597,7 @@ impl CryptoBackend for OpenSslBackend {
         public_exponent: &[u8],
         plaintext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         let rsa = rsa_pub_from_components(modulus, public_exponent)?;
         let pkey = PKey::from_rsa(rsa).map_err(|_| HsmError::KeyHandleInvalid)?;
@@ -1494,6 +1613,10 @@ impl CryptoBackend for OpenSslBackend {
         // OpenSSL default changes can't silently shift behaviour.
         ctx.set_rsa_mgf1_md(md)
             .map_err(|_| HsmError::GeneralError)?;
+        if !label.is_empty() {
+            ctx.set_rsa_oaep_label(label)
+                .map_err(|_| HsmError::GeneralError)?;
+        }
 
         let mut out = vec![0u8; pkey.size()];
         let len = ctx
@@ -1508,6 +1631,7 @@ impl CryptoBackend for OpenSslBackend {
         private_key_der: &[u8],
         ciphertext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         enforce_fips_post_gate()?;
         let pkey = rsa_priv_from_der(private_key_der)?;
@@ -1521,6 +1645,10 @@ impl CryptoBackend for OpenSslBackend {
             .map_err(|_| HsmError::GeneralError)?;
         ctx.set_rsa_mgf1_md(md)
             .map_err(|_| HsmError::GeneralError)?;
+        if !label.is_empty() {
+            ctx.set_rsa_oaep_label(label)
+                .map_err(|_| HsmError::GeneralError)?;
+        }
 
         let mut out = vec![0u8; pkey.size()];
         let len = ctx
@@ -1581,40 +1709,15 @@ impl CryptoBackend for OpenSslBackend {
     }
 
     fn generate_ec_p256_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
-        let group =
-            EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(|_| HsmError::GeneralError)?;
-        let ec_key = EcKey::generate(&group).map_err(|_| HsmError::GeneralError)?;
-
-        let priv_bytes = ec_key
-            .private_key()
-            .to_vec_padded(32)
-            .map_err(|_| HsmError::GeneralError)?;
-
-        let mut ctx = BigNumContext::new().map_err(|_| HsmError::GeneralError)?;
-        let pub_bytes = ec_key
-            .public_key()
-            .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
-            .map_err(|_| HsmError::GeneralError)?;
-
-        Ok((RawKeyMaterial::new(priv_bytes), pub_bytes))
+        generate_ec_key_pair(Nid::X9_62_PRIME256V1, 32)
     }
 
     fn generate_ec_p384_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
-        let group = EcGroup::from_curve_name(Nid::SECP384R1).map_err(|_| HsmError::GeneralError)?;
-        let ec_key = EcKey::generate(&group).map_err(|_| HsmError::GeneralError)?;
+        generate_ec_key_pair(Nid::SECP384R1, 48)
+    }
 
-        let priv_bytes = ec_key
-            .private_key()
-            .to_vec_padded(48)
-            .map_err(|_| HsmError::GeneralError)?;
-
-        let mut ctx = BigNumContext::new().map_err(|_| HsmError::GeneralError)?;
-        let pub_bytes = ec_key
-            .public_key()
-            .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
-            .map_err(|_| HsmError::GeneralError)?;
-
-        Ok((RawKeyMaterial::new(priv_bytes), pub_bytes))
+    fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+        generate_ec_key_pair(Nid::SECP521R1, 66)
     }
 
     fn generate_ed25519_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
@@ -1676,9 +1779,10 @@ impl CryptoBackend for OpenSslBackend {
         peer_public_key_sec1: &[u8],
         okm_len: Option<usize>,
     ) -> HsmResult<RawKeyMaterial> {
+        let nid = Nid::X9_62_PRIME256V1;
         ecdh_derive(
-            Nid::X9_62_PRIME256V1,
-            P256_OID,
+            nid,
+            EC_PARAMS_P256,
             32,
             private_key_bytes,
             peer_public_key_sec1,
@@ -1692,14 +1796,60 @@ impl CryptoBackend for OpenSslBackend {
         peer_public_key_sec1: &[u8],
         okm_len: Option<usize>,
     ) -> HsmResult<RawKeyMaterial> {
+        let nid = Nid::SECP384R1;
         ecdh_derive(
-            Nid::SECP384R1,
-            P384_OID,
+            nid,
+            EC_PARAMS_P384,
             48,
             private_key_bytes,
             peer_public_key_sec1,
             okm_len,
         )
+    }
+
+    fn ecdh_p521(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+        okm_len: Option<usize>,
+    ) -> HsmResult<RawKeyMaterial> {
+        let nid = Nid::SECP521R1;
+        ecdh_derive(
+            nid,
+            EC_PARAMS_P521,
+            66,
+            private_key_bytes,
+            peer_public_key_sec1,
+            okm_len,
+        )
+    }
+
+    fn ecdh_p256_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        ecdh_shared_secret(
+            Nid::X9_62_PRIME256V1,
+            private_key_bytes,
+            peer_public_key_sec1,
+        )
+    }
+
+    fn ecdh_p384_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        ecdh_shared_secret(Nid::SECP384R1, private_key_bytes, peer_public_key_sec1)
+    }
+
+    fn ecdh_p521_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        ecdh_shared_secret(Nid::SECP521R1, private_key_bytes, peer_public_key_sec1)
     }
 }
 

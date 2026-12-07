@@ -428,3 +428,84 @@ fn cache_evicts_lru_deterministically() {
     assert!(cache.get_with_meta(&fp_b).is_some());
     assert!(cache.get_with_meta(&fp_c).is_some());
 }
+
+/// The core 0.12 trait surface against a live token: P-521, raw ECDH `Z`,
+/// GCM with a caller IV and AAD, an OAEP label, and both key-wrap modes.
+#[test]
+#[ignore]
+fn live_token_core_0_12_surface() {
+    use craton_hsm::crypto::backend::CryptoBackend;
+    use craton_hsm::crypto::sign::OaepHash;
+    use craton_hsm_pkcs11::Pkcs11PassthroughBackend;
+
+    let lib = std::env::var("CRATON_HSM_PKCS11_LIB").expect("set CRATON_HSM_PKCS11_LIB");
+    let slot: u64 = std::env::var("CRATON_HSM_PKCS11_SLOT")
+        .expect("set CRATON_HSM_PKCS11_SLOT")
+        .parse()
+        .expect("slot must be a decimal integer");
+    let pin = std::env::var("CRATON_HSM_PKCS11_USER_PIN").expect("set CRATON_HSM_PKCS11_USER_PIN");
+    let b = Pkcs11PassthroughBackend::new(Pkcs11PassthroughConfig::new(
+        PathBuf::from(lib),
+        slot,
+        Zeroizing::new(pin),
+    ))
+    .expect("backend init");
+
+    let (sk, pk) = craton_hsm::crypto::keygen::generate_ec_p521_key_pair().unwrap();
+    let sig = b.ecdsa_p521_sign(sk.as_bytes(), b"msg").expect("p521 sign");
+    assert!(b.ecdsa_p521_verify(&pk, b"msg", &sig).unwrap());
+    assert!(!b.ecdsa_p521_verify(&pk, b"other", &sig).unwrap());
+
+    let (sk2, pk2) = craton_hsm::crypto::keygen::generate_ec_p521_key_pair().unwrap();
+    let z = b
+        .ecdh_p521_shared_secret(sk.as_bytes(), &pk2)
+        .expect("ecdh z");
+    let z_sw = craton_hsm::crypto::derive::ecdh_p521_shared_secret(sk2.as_bytes(), &pk).unwrap();
+    assert_eq!(z.as_bytes(), z_sw.as_bytes());
+
+    let key = [0x22u8; 32];
+    let iv = [0x33u8; 12];
+    let ct = b
+        .aes_256_gcm_encrypt_with_iv(&key, &iv, b"aad", b"gcm")
+        .expect("gcm iv");
+    assert_eq!(
+        craton_hsm::crypto::encrypt::aes_256_gcm_decrypt_with_iv(&key, &iv, b"aad", &ct).unwrap(),
+        b"gcm"
+    );
+    assert!(b
+        .aes_256_gcm_decrypt_with_iv(&key, &iv, b"bad", &ct)
+        .is_err());
+
+    let (n, e, der) = {
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+        let k = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        (
+            k.n().to_bytes_be(),
+            k.e().to_bytes_be(),
+            k.to_pkcs8_der().unwrap(),
+        )
+    };
+    let ct = b
+        .rsa_oaep_encrypt(&n, &e, b"oaep", OaepHash::Sha256, b"label")
+        .expect("oaep");
+    let der = der.as_bytes();
+    assert_eq!(
+        b.rsa_oaep_decrypt(der, &ct, OaepHash::Sha256, b"label")
+            .unwrap(),
+        b"oaep"
+    );
+    assert!(b
+        .rsa_oaep_decrypt(der, &ct, OaepHash::Sha256, b"other")
+        .is_err());
+
+    for target in [&[0x44u8; 16][..], &[0x55u8; 24][..]] {
+        let wrapped = b.aes_key_wrap(&key, target, false).expect("wrap");
+        let sw = craton_hsm::crypto::wrap::aes_key_wrap(&key, target, false).unwrap();
+        assert_eq!(wrapped, sw);
+        assert_eq!(
+            &b.aes_key_unwrap(&key, &wrapped, false).unwrap()[..],
+            target
+        );
+    }
+}

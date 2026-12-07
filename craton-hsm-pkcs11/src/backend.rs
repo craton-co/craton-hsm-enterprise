@@ -11,6 +11,10 @@ use craton_hsm::crypto::backend::CryptoBackend;
 use craton_hsm::crypto::digest::DigestAccumulator;
 use craton_hsm::crypto::sign::{HashAlg, OaepHash};
 use craton_hsm::error::{HsmError, HsmResult};
+// DER-encoded named-curve OIDs (RFC 5480 §2.1.1.1); core 0.11.5 does not export them.
+const EC_PARAMS_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const EC_PARAMS_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+const EC_PARAMS_P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
 use craton_hsm::pkcs11_abi::types::CK_MECHANISM_TYPE;
 use craton_hsm::store::key_material::RawKeyMaterial;
 use cryptoki::mechanism::aead::GcmParams;
@@ -26,10 +30,6 @@ use crate::digest_info::{build_digest_info, expected_digest_len};
 use crate::error::{classify_verify_result, pkcs11_err};
 use crate::pool::{PooledSession, SessionPool};
 
-// P-256 OID 1.2.840.10045.3.1.7 (DER)
-const EC_PARAMS_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-// P-384 OID 1.3.132.0.34 (DER)
-const EC_PARAMS_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
 // Ed25519 OID 1.3.101.112 (DER)
 const EC_PARAMS_ED25519: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
 
@@ -452,13 +452,30 @@ impl Pkcs11PassthroughBackend {
         Mechanism::RsaPkcsPss(params)
     }
 
-    fn rsa_oaep_mech(hash_alg: OaepHash) -> Mechanism<'static> {
+    /// RFC 5649 (`CKM_AES_KEY_WRAP_PAD`) when `padded`, else RFC 3394.
+    fn key_wrap_mech(padded: bool) -> Mechanism<'static> {
+        if padded {
+            Mechanism::AesKeyWrapPad
+        } else {
+            Mechanism::AesKeyWrap
+        }
+    }
+
+    fn rsa_oaep_mech(hash_alg: OaepHash, label: &[u8]) -> Mechanism<'_> {
         let (h, mgf) = match hash_alg {
             OaepHash::Sha256 => (Mechanism::Sha256.mechanism_type(), PkcsMgfType::MGF1_SHA256),
             OaepHash::Sha384 => (Mechanism::Sha384.mechanism_type(), PkcsMgfType::MGF1_SHA384),
             OaepHash::Sha512 => (Mechanism::Sha512.mechanism_type(), PkcsMgfType::MGF1_SHA512),
         };
-        Mechanism::RsaPkcsOaep(PkcsOaepParams::new(h, mgf, PkcsOaepSource::empty()))
+        Mechanism::RsaPkcsOaep(PkcsOaepParams::new(
+            h,
+            mgf,
+            if label.is_empty() {
+                PkcsOaepSource::empty()
+            } else {
+                PkcsOaepSource::data_specified(label)
+            },
+        ))
     }
 }
 impl CryptoBackend for Pkcs11PassthroughBackend {
@@ -926,8 +943,9 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
         public_exponent: &[u8],
         plaintext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        let mech = Self::rsa_oaep_mech(hash_alg);
+        let mech = Self::rsa_oaep_mech(hash_alg, label);
         self.pool.with_session(|sess| {
             let h = Self::import_rsa_pub(sess, modulus, public_exponent)?;
             sess.session()
@@ -941,8 +959,9 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
         private_key_der: &[u8],
         ciphertext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
-        let mech = Self::rsa_oaep_mech(hash_alg);
+        let mech = Self::rsa_oaep_mech(hash_alg, label);
         self.pool.with_session(|sess| {
             let h = Self::import_rsa_priv(sess, private_key_der)?;
             sess.session().decrypt(&mech, h, ciphertext).map_err(|e| {
@@ -1279,6 +1298,8 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
         let fips = fips_mode || self.fips_mode;
+        let padded = false; // core 0.11.5's trait is RFC 3394 only
+        let mech = Self::key_wrap_mech(padded);
         let result: HsmResult<Vec<u8>> = self.pool.with_session(|sess| {
             let (kek, _) = Self::import_aes(sess, wrapping_key)?;
 
@@ -1336,7 +1357,7 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
 
             let result = sess
                 .session()
-                .wrap_key(&Mechanism::AesKeyWrapPad, kek, target)
+                .wrap_key(&mech, kek, target)
                 .map_err(pkcs11_err);
             let _ = sess.session().destroy_object(target);
             result
@@ -1379,6 +1400,8 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
         let fips = fips_mode || self.fips_mode;
+        let padded = false; // core 0.11.5's trait is RFC 3394 only
+        let mech = Self::key_wrap_mech(padded);
         let result: HsmResult<Vec<u8>> = self.pool.with_session(|sess| {
             let (kek, _) = Self::import_aes(sess, wrapping_key)?;
             let unwrap_template = vec![
@@ -1390,12 +1413,7 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
             ];
             let unwrapped = sess
                 .session()
-                .unwrap_key(
-                    &Mechanism::AesKeyWrapPad,
-                    kek,
-                    wrapped_key,
-                    &unwrap_template,
-                )
+                .unwrap_key(&mech, kek, wrapped_key, &unwrap_template)
                 .map_err(pkcs11_err)?;
             let attrs_res = sess
                 .session()
@@ -1466,6 +1484,185 @@ impl CryptoBackend for Pkcs11PassthroughBackend {
             48,
             |a, b, c| craton_hsm::crypto::derive::ecdh_p384(a, b, c),
         )
+    }
+
+    fn ecdsa_p521_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
+        self.pool.with_session(|sess| {
+            let h = Self::import_ec_priv(sess, private_key_bytes, EC_PARAMS_P521, b"ec-p521-priv")?;
+            sess.session()
+                .sign(&Mechanism::EcdsaSha512, h, data)
+                .map_err(pkcs11_err)
+        })
+    }
+
+    fn ecdsa_p521_verify(
+        &self,
+        public_key_sec1: &[u8],
+        data: &[u8],
+        signature_der: &[u8],
+    ) -> HsmResult<bool> {
+        self.pool.with_session(|sess| {
+            let h = Self::import_ec_pub(sess, public_key_sec1, EC_PARAMS_P521, b"ec-p521-pub")?;
+            classify_verify_result(sess.session().verify(
+                &Mechanism::EcdsaSha512,
+                h,
+                data,
+                signature_der,
+            ))
+            .into_bool()
+        })
+    }
+
+    fn ecdsa_p521_sign_prehashed(
+        &self,
+        private_key_bytes: &[u8],
+        digest: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        self.pool.with_session(|sess| {
+            let h = Self::import_ec_priv(sess, private_key_bytes, EC_PARAMS_P521, b"ec-p521-priv")?;
+            sess.session()
+                .sign(&Mechanism::Ecdsa, h, digest)
+                .map_err(pkcs11_err)
+        })
+    }
+
+    fn ecdsa_p521_verify_prehashed(
+        &self,
+        public_key_sec1: &[u8],
+        digest: &[u8],
+        signature_der: &[u8],
+    ) -> HsmResult<bool> {
+        self.pool.with_session(|sess| {
+            let h = Self::import_ec_pub(sess, public_key_sec1, EC_PARAMS_P521, b"ec-p521-pub")?;
+            classify_verify_result(sess.session().verify(
+                &Mechanism::Ecdsa,
+                h,
+                digest,
+                signature_der,
+            ))
+            .into_bool()
+        })
+    }
+
+    fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+        self.generate_ec_key_pair_inner(
+            EC_PARAMS_P521,
+            "P-521",
+            craton_hsm::crypto::keygen::generate_ec_p521_key_pair,
+        )
+    }
+
+    fn ecdh_p521(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+        okm_len: Option<usize>,
+    ) -> HsmResult<RawKeyMaterial> {
+        self.ecdh_inner(
+            private_key_bytes,
+            peer_public_key_sec1,
+            okm_len,
+            EC_PARAMS_P521,
+            b"ec-p521-priv",
+            66,
+            craton_hsm::crypto::derive::ecdh_p521,
+        )
+    }
+
+    // CKD_NULL with a field-size value length is the raw shared secret Z.
+    fn ecdh_p256_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        self.ecdh_inner(
+            private_key_bytes,
+            peer_public_key_sec1,
+            Some(32),
+            EC_PARAMS_P256,
+            b"ec-p256-priv",
+            32,
+            |k, p, _| craton_hsm::crypto::derive::ecdh_p256_shared_secret(k, p),
+        )
+    }
+
+    fn ecdh_p384_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        self.ecdh_inner(
+            private_key_bytes,
+            peer_public_key_sec1,
+            Some(48),
+            EC_PARAMS_P384,
+            b"ec-p384-priv",
+            48,
+            |k, p, _| craton_hsm::crypto::derive::ecdh_p384_shared_secret(k, p),
+        )
+    }
+
+    fn ecdh_p521_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        self.ecdh_inner(
+            private_key_bytes,
+            peer_public_key_sec1,
+            Some(66),
+            EC_PARAMS_P521,
+            b"ec-p521-priv",
+            66,
+            |k, p, _| craton_hsm::crypto::derive::ecdh_p521_shared_secret(k, p),
+        )
+    }
+
+    // The caller owns IV uniqueness here, as with core's CK_GCM_PARAMS path.
+    fn aes_256_gcm_encrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        if iv.len() != 12 {
+            return Err(HsmError::MechanismParamInvalid);
+        }
+        self.pool.with_session(|sess| {
+            let (handle, _fp) = Self::import_aes(sess, key)?;
+            let mech = Mechanism::AesGcm(GcmParams::new(iv, aad, 128.into()));
+            sess.session()
+                .encrypt(&mech, handle, plaintext)
+                .map_err(pkcs11_err)
+        })
+    }
+
+    fn aes_256_gcm_decrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        data: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        if iv.len() != 12 {
+            return Err(HsmError::MechanismParamInvalid);
+        }
+        if data.len() < 16 {
+            return Err(HsmError::EncryptedDataInvalid);
+        }
+        self.pool.with_session(|sess| {
+            let (handle, _fp) = Self::import_aes(sess, key)?;
+            let mech = Mechanism::AesGcm(GcmParams::new(iv, aad, 128.into()));
+            sess.session()
+                .decrypt(&mech, handle, data)
+                .map_err(|e| match pkcs11_err(e) {
+                    HsmError::EncryptedDataInvalid
+                    | HsmError::DataInvalid
+                    | HsmError::EncryptedDataLenRange => HsmError::EncryptedDataInvalid,
+                    other => other,
+                })
+        })
     }
 }
 

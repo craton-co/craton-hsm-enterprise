@@ -101,6 +101,16 @@ impl<B: CryptoBackend> ApprovedModeBackend<B> {
         check_mechanism_approved(mechanism, &self.config).map_err(|_| HsmError::MechanismInvalid)
     }
 
+    /// Gate an AES operation by its key length.
+    fn gate_aes(&self, key: &[u8]) -> HsmResult<()> {
+        self.gate(match key.len() {
+            16 => "AES-128",
+            24 => "AES-192",
+            32 => "AES-256",
+            _ => return Err(HsmError::MechanismInvalid),
+        })
+    }
+
     /// Map a PKCS#11 digest mechanism constant to the string name the
     /// classifier understands.
     fn digest_mech_name(mech: CK_MECHANISM_TYPE) -> Option<&'static str> {
@@ -332,46 +342,22 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
 
     fn aes_cbc_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
         // Use the key length to choose the appropriate mechanism string.
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_cbc_encrypt(key, iv, plaintext)
     }
 
     fn aes_cbc_decrypt(&self, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> HsmResult<Vec<u8>> {
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_cbc_decrypt(key, iv, ciphertext)
     }
 
     fn aes_ctr_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_ctr_encrypt(key, iv, plaintext)
     }
 
     fn aes_ctr_decrypt(&self, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> HsmResult<Vec<u8>> {
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_ctr_decrypt(key, iv, ciphertext)
     }
 
@@ -381,10 +367,11 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         public_exponent: &[u8],
         plaintext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         self.gate("RSA-2048")?;
         self.inner
-            .rsa_oaep_encrypt(modulus, public_exponent, plaintext, hash_alg)
+            .rsa_oaep_encrypt(modulus, public_exponent, plaintext, hash_alg, label)
     }
 
     fn rsa_oaep_decrypt(
@@ -392,10 +379,11 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         private_key_der: &[u8],
         ciphertext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         self.gate("RSA-2048")?;
         self.inner
-            .rsa_oaep_decrypt(private_key_der, ciphertext, hash_alg)
+            .rsa_oaep_decrypt(private_key_der, ciphertext, hash_alg, label)
     }
 
     // ========================================================================
@@ -477,13 +465,7 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         key_to_wrap: &[u8],
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
-        let mech = match wrapping_key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(wrapping_key)?;
         self.inner
             .aes_key_wrap(wrapping_key, key_to_wrap, fips_mode)
     }
@@ -494,13 +476,7 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         wrapped_key: &[u8],
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
-        let mech = match wrapping_key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(wrapping_key)?;
         self.inner
             .aes_key_unwrap(wrapping_key, wrapped_key, fips_mode)
     }
@@ -531,6 +507,114 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         self.gate("ECDSA-P384")?;
         self.inner
             .ecdh_p384(private_key_bytes, peer_public_key_sec1, okm_len)
+    }
+
+    // shortcut: the classifier has no P-521 entry, so every P-521 call is refused
+    // as unapproved; add `ECDSA-P521` to `ApprovedModeConfig` when a deployment needs it.
+    fn ecdsa_p521_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
+        self.gate("ECDSA-P521")?;
+        self.inner.ecdsa_p521_sign(private_key_bytes, data)
+    }
+
+    fn ecdsa_p521_verify(
+        &self,
+        public_key_sec1: &[u8],
+        data: &[u8],
+        signature: &[u8],
+    ) -> HsmResult<bool> {
+        self.gate("ECDSA-P521")?;
+        self.inner
+            .ecdsa_p521_verify(public_key_sec1, data, signature)
+    }
+
+    fn ecdsa_p521_sign_prehashed(
+        &self,
+        private_key_bytes: &[u8],
+        digest: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        self.gate("ECDSA-P521-PREHASHED")?;
+        self.inner
+            .ecdsa_p521_sign_prehashed(private_key_bytes, digest)
+    }
+
+    fn ecdsa_p521_verify_prehashed(
+        &self,
+        public_key_sec1: &[u8],
+        digest: &[u8],
+        signature: &[u8],
+    ) -> HsmResult<bool> {
+        self.gate("ECDSA-P521-PREHASHED")?;
+        self.inner
+            .ecdsa_p521_verify_prehashed(public_key_sec1, digest, signature)
+    }
+
+    fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+        self.gate("ECDSA-P521")?;
+        self.inner.generate_ec_p521_key_pair()
+    }
+
+    fn ecdh_p521(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+        okm_len: Option<usize>,
+    ) -> HsmResult<RawKeyMaterial> {
+        self.gate("ECDSA-P521")?;
+        self.inner
+            .ecdh_p521(private_key_bytes, peer_public_key_sec1, okm_len)
+    }
+
+    fn ecdh_p256_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        self.gate("ECDSA-P256")?;
+        self.inner
+            .ecdh_p256_shared_secret(private_key_bytes, peer_public_key_sec1)
+    }
+
+    fn ecdh_p384_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        self.gate("ECDSA-P384")?;
+        self.inner
+            .ecdh_p384_shared_secret(private_key_bytes, peer_public_key_sec1)
+    }
+
+    fn ecdh_p521_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        self.gate("ECDSA-P521")?;
+        self.inner
+            .ecdh_p521_shared_secret(private_key_bytes, peer_public_key_sec1)
+    }
+
+    fn aes_256_gcm_encrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        self.gate_aes(key)?;
+        self.inner
+            .aes_256_gcm_encrypt_with_iv(key, iv, aad, plaintext)
+    }
+
+    fn aes_256_gcm_decrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        data: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        self.gate_aes(key)?;
+        self.inner.aes_256_gcm_decrypt_with_iv(key, iv, aad, data)
     }
 
     // PQC mechanisms (ML-KEM / ML-DSA / SLH-DSA / hybrid) are not yet

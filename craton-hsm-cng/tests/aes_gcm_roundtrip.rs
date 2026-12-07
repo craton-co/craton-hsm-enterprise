@@ -90,7 +90,7 @@ fn aes_256_gcm_wrong_key_is_rejected() {
 #[test]
 fn aes_256_gcm_rejects_wrong_key_length() {
     let be = backend();
-    let short_key = [0u8; 16];
+    let short_key = [0u8; 20];
     assert!(be.aes_256_gcm_encrypt(&short_key, b"x").is_err());
     assert!(be.aes_256_gcm_decrypt(&short_key, &[0u8; 64]).is_err());
 }

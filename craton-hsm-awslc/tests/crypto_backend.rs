@@ -440,10 +440,10 @@ fn test_rsa_oaep_sha256_roundtrip() {
     let plaintext = b"RSA-OAEP SHA-256 test";
 
     let ct = b
-        .rsa_oaep_encrypt(&modulus, &pub_exp, plaintext, OaepHash::Sha256)
+        .rsa_oaep_encrypt(&modulus, &pub_exp, plaintext, OaepHash::Sha256, b"")
         .unwrap();
     let pt = b
-        .rsa_oaep_decrypt(priv_der.as_bytes(), &ct, OaepHash::Sha256)
+        .rsa_oaep_decrypt(priv_der.as_bytes(), &ct, OaepHash::Sha256, b"")
         .unwrap();
     assert_eq!(pt, plaintext);
 }
@@ -455,10 +455,10 @@ fn test_rsa_oaep_sha384_roundtrip() {
     let plaintext = b"RSA-OAEP SHA-384";
 
     let ct = b
-        .rsa_oaep_encrypt(&modulus, &pub_exp, plaintext, OaepHash::Sha384)
+        .rsa_oaep_encrypt(&modulus, &pub_exp, plaintext, OaepHash::Sha384, b"")
         .unwrap();
     let pt = b
-        .rsa_oaep_decrypt(priv_der.as_bytes(), &ct, OaepHash::Sha384)
+        .rsa_oaep_decrypt(priv_der.as_bytes(), &ct, OaepHash::Sha384, b"")
         .unwrap();
     assert_eq!(pt, plaintext);
 }
@@ -470,10 +470,10 @@ fn test_rsa_oaep_sha512_roundtrip() {
     let plaintext = b"RSA-OAEP SHA-512";
 
     let ct = b
-        .rsa_oaep_encrypt(&modulus, &pub_exp, plaintext, OaepHash::Sha512)
+        .rsa_oaep_encrypt(&modulus, &pub_exp, plaintext, OaepHash::Sha512, b"")
         .unwrap();
     let pt = b
-        .rsa_oaep_decrypt(priv_der.as_bytes(), &ct, OaepHash::Sha512)
+        .rsa_oaep_decrypt(priv_der.as_bytes(), &ct, OaepHash::Sha512, b"")
         .unwrap();
     assert_eq!(pt, plaintext);
 }
@@ -484,10 +484,10 @@ fn test_rsa_oaep_wrong_key() {
     let (_, modulus, pub_exp) = b.generate_rsa_key_pair(2048, false).unwrap();
     let (other_priv, _, _) = b.generate_rsa_key_pair(2048, false).unwrap();
     let ct = b
-        .rsa_oaep_encrypt(&modulus, &pub_exp, b"test", OaepHash::Sha256)
+        .rsa_oaep_encrypt(&modulus, &pub_exp, b"test", OaepHash::Sha256, b"")
         .unwrap();
     assert!(b
-        .rsa_oaep_decrypt(other_priv.as_bytes(), &ct, OaepHash::Sha256)
+        .rsa_oaep_decrypt(other_priv.as_bytes(), &ct, OaepHash::Sha256, b"")
         .is_err());
 }
 
@@ -695,7 +695,7 @@ fn test_aes_128_key_wrap_roundtrip() {
     let unwrapped = b
         .aes_key_unwrap(wrapping_key.as_bytes(), &wrapped, false)
         .unwrap();
-    assert_eq!(unwrapped, key_to_wrap.as_bytes());
+    assert_eq!(&unwrapped[..], key_to_wrap.as_bytes());
 }
 
 #[test]
@@ -710,7 +710,7 @@ fn test_aes_256_key_wrap_roundtrip() {
     let unwrapped = b
         .aes_key_unwrap(wrapping_key.as_bytes(), &wrapped, false)
         .unwrap();
-    assert_eq!(unwrapped, key_to_wrap.as_bytes());
+    assert_eq!(&unwrapped[..], key_to_wrap.as_bytes());
 }
 
 #[test]

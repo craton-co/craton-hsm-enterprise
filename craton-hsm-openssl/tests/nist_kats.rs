@@ -276,10 +276,10 @@ fn ecdsa_p256_verify_rfc6979_sample_kat() {
     // Round-trip SEC1 through the backend's verify path to be sure the
     // public surface accepts the RFC 6979 key encoding.
     //
-    // The backend's `ecdsa_p256_verify` takes a DER-encoded signature; build one.
-    let der = sig.to_der().unwrap();
+    // The backend's `ecdsa_p256_verify` takes raw r || s (PKCS#11 v3.2 §2.3.1).
+    let raw = [r, s].concat();
     let b = OpenSslBackend;
-    let ok = b.ecdsa_p256_verify(&sec1, msg, &der).unwrap();
+    let ok = b.ecdsa_p256_verify(&sec1, msg, &raw).unwrap();
     assert!(
         ok,
         "backend-level ecdsa_p256_verify must agree with raw library"

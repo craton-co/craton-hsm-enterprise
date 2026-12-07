@@ -6,7 +6,7 @@
 //! and verify they work under the other. Together with the per-backend KATs
 //! they establish that the two crypto backends agree on wire-level formats:
 //!
-//! - ECDSA P-256 signatures (DER-encoded r‖s)
+//! - ECDSA P-256 signatures (raw r‖s, PKCS#11 v3.2 §2.3.1)
 //! - RSA-2048 PKCS#1 v1.5 signatures
 //! - AES-256-GCM ciphertexts (layout: 12-byte nonce ‖ ciphertext ‖ 16-byte tag)
 //!
