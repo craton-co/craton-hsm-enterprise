@@ -428,8 +428,6 @@ fn cache_evicts_lru_deterministically() {
     assert!(cache.get_with_meta(&fp_b).is_some());
     assert!(cache.get_with_meta(&fp_c).is_some());
 }
-<<<<<<< HEAD
-=======
 
 /// The core 0.11.5 trait surface against a live token: P-521, raw ECDH `Z`,
 /// GCM with a caller IV and AAD, an OAEP label, and both key-wrap modes.
@@ -548,6 +546,11 @@ fn live_token_ecdh_matches_core_hkdf() {
     let sw = derive::ecdh_p384(sk.as_bytes(), &pk2, None).unwrap();
     assert_eq!(tok.as_bytes(), sw.as_bytes(), "p384");
 
+    let (sk, _) = keygen::generate_ec_p521_key_pair().unwrap();
+    let (_, pk2) = keygen::generate_ec_p521_key_pair().unwrap();
+    let tok = b.ecdh_p521(sk.as_bytes(), &pk2, Some(32)).expect("p521");
+    let sw = derive::ecdh_p521(sk.as_bytes(), &pk2, Some(32)).unwrap();
+    assert_eq!(tok.as_bytes(), sw.as_bytes(), "p521");
 }
 
 /// Audit 17: a second backend on the same library must not finalize the

@@ -583,24 +583,12 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
 
     fn aes_cbc_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
         // Use the key length to choose the appropriate mechanism string.
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_cbc_encrypt(key, iv, plaintext)
     }
 
     fn aes_cbc_decrypt(&self, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> HsmResult<Vec<u8>> {
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_cbc_decrypt(key, iv, ciphertext)
     }
 
@@ -625,24 +613,12 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
     }
 
     fn aes_ctr_encrypt(&self, key: &[u8], iv: &[u8], plaintext: &[u8]) -> HsmResult<Vec<u8>> {
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_ctr_encrypt(key, iv, plaintext)
     }
 
     fn aes_ctr_decrypt(&self, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> HsmResult<Vec<u8>> {
-        let mech = match key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(key)?;
         self.inner.aes_ctr_decrypt(key, iv, ciphertext)
     }
 
@@ -652,10 +628,11 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         public_exponent: &[u8],
         plaintext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         self.gate_rsa_pub(modulus, false)?;
         self.inner
-            .rsa_oaep_encrypt(modulus, public_exponent, plaintext, hash_alg)
+            .rsa_oaep_encrypt(modulus, public_exponent, plaintext, hash_alg, label)
     }
 
     fn rsa_oaep_decrypt(
@@ -663,10 +640,11 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         private_key_der: &[u8],
         ciphertext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         self.gate_rsa_priv(private_key_der, false)?;
         self.inner
-            .rsa_oaep_decrypt(private_key_der, ciphertext, hash_alg)
+            .rsa_oaep_decrypt(private_key_der, ciphertext, hash_alg, label)
     }
 
     fn rsa_oaep_encrypt_with_handle(
@@ -787,13 +765,7 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         key_to_wrap: &[u8],
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
-        let mech = match wrapping_key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(wrapping_key)?;
         self.inner
             .aes_key_wrap(wrapping_key, key_to_wrap, fips_mode)
     }
@@ -804,13 +776,7 @@ impl<B: CryptoBackend> CryptoBackend for ApprovedModeBackend<B> {
         wrapped_key: &[u8],
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
-        let mech = match wrapping_key.len() {
-            16 => "AES-128",
-            24 => "AES-192",
-            32 => "AES-256",
-            _ => return Err(HsmError::MechanismInvalid),
-        };
-        self.gate(mech)?;
+        self.gate_aes(wrapping_key)?;
         self.inner
             .aes_key_unwrap(wrapping_key, wrapped_key, fips_mode)
     }

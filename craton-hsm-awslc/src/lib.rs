@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Craton Software Company
 #![deny(missing_docs)]
-//! aws-lc-rs CryptoBackend implementation — wraps the FIPS-validated AWS-LC library.
+//! aws-lc-rs CryptoBackend implementation вЂ” wraps the FIPS-validated AWS-LC library.
 //!
 //! This crate provides a [`CryptoBackend`] implementation backed by
 //! [aws-lc-rs](https://github.com/aws/aws-lc-rs), which links against a
@@ -25,12 +25,12 @@
 //! before 2^32 encryptions under a single key to stay within the birthday-bound safety
 //! margin for random nonce collision.
 //!
-//! ## ⚠️ Nonce-counter limitations
+//! ## вљ пёЏ Nonce-counter limitations
 //!
 //! The in-process counter ([`AES_GCM_COUNTERS`]) is **best-effort and per-process only**:
 //!
 //! - It does **not** persist across process restarts. A long-lived key reused across
-//!   restarts will silently regain a fresh 2³² budget on each restart.
+//!   restarts will silently regain a fresh 2ВіВІ budget on each restart.
 //! - It does **not** synchronize across processes, threads-of-other-processes, or hosts.
 //! - When the bounded map fills up, cold entries may be evicted; that key's count then
 //!   restarts from zero on the next encryption.
@@ -75,7 +75,7 @@ pub use gcm_counter::PersistentGcmCounter;
 use aws_lc_rs::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
     agreement, cipher, digest, hkdf,
-    key_wrap::{self, KeyEncryptionKey, KeyWrap},
+    key_wrap::{self, KeyEncryptionKey, KeyWrap, KeyWrapPadded},
     rand as awslc_rand, rsa as awslc_rsa,
     signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair},
 };
@@ -90,6 +90,7 @@ use zeroize::Zeroizing;
 
 use craton_hsm::crypto::backend::CryptoBackend;
 use craton_hsm::crypto::digest::DigestAccumulator;
+use craton_hsm::crypto::rustcrypto_backend::RustCryptoBackend;
 use craton_hsm::crypto::sign::{HashAlg, OaepHash};
 use craton_hsm::error::{HsmError, HsmResult};
 use craton_hsm::pkcs11_abi::constants::*;
@@ -181,11 +182,13 @@ const GCM_EVICT_INTERVAL: usize = 1024;
 /// material. Versioned string so future migrations can bump the suffix.
 const HKDF_SALT: &[u8] = b"CratonHSM-ECDH-HKDF-Salt-v1";
 
-/// DER-encoded OID 1.2.840.10045.3.1.7 (P-256 / prime256v1), RFC 5480 §2.1.1.1.
+/// DER-encoded OID 1.2.840.10045.3.1.7 (P-256 / prime256v1), RFC 5480 В§2.1.1.1.
 const P256_OID: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 
-/// DER-encoded OID 1.3.132.0.34 (P-384 / secp384r1), RFC 5480 §2.1.1.1.
+/// DER-encoded OID 1.3.132.0.34 (P-384 / secp384r1), RFC 5480 В§2.1.1.1.
 const P384_OID: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+/// secp521r1 (1.3.132.0.35), DER-encoded.
+const P521_OID: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
 
 /// Reserve a nonce for an encryption under `key`. Returns an error if the
 /// per-key encryption count has reached the NIST SP 800-38D limit.
@@ -219,12 +222,12 @@ fn reserve_gcm_nonce(key: &[u8]) -> HsmResult<()> {
 
     // Single `persisted_state` call: hydration AND poison check share
     // the same snapshot. The previous two-call sequence was a TOCTOU
-    // window — between the `or_insert_with` hydrate and the standalone
+    // window вЂ” between the `or_insert_with` hydrate and the standalone
     // poison check, another thread could have observed the in-memory
     // counter and made progress before we noticed the disk poison.
     let (persisted, disk_poisoned) = persist.persisted_state(&fp);
     if disk_poisoned {
-        tracing::error!("AES-GCM key is poisoned on disk — refusing to encrypt; rotate key");
+        tracing::error!("AES-GCM key is poisoned on disk вЂ” refusing to encrypt; rotate key");
         return Err(HsmError::GeneralError);
     }
 
@@ -239,11 +242,11 @@ fn reserve_gcm_nonce(key: &[u8]) -> HsmResult<()> {
     let counter = entry.value();
 
     // Reserve the next count. We hold the per-key lock for the entire
-    // reservation, so a single load+check+store is sufficient — the
+    // reservation, so a single load+check+store is sufficient вЂ” the
     // previous `compare_exchange_weak` loop was dead code because no
     // other thread can race the counter under this lock.
     //
-    // Re: audit finding C1 ("concurrent caller defeats the rollback") —
+    // Re: audit finding C1 ("concurrent caller defeats the rollback") вЂ”
     // confirmed false-positive. The critical invariant is that *this*
     // caller only emits a nonce after `record_advance` returns Ok. On
     // journal failure we return Err before emitting anything, and any
@@ -257,7 +260,7 @@ fn reserve_gcm_nonce(key: &[u8]) -> HsmResult<()> {
             tracing::error!(error=?e, "failed to persist GCM poison record");
         }
         tracing::error!(
-            "AES-GCM nonce limit reached for key — refusing to encrypt; rotate key immediately"
+            "AES-GCM nonce limit reached for key вЂ” refusing to encrypt; rotate key immediately"
         );
         return Err(HsmError::GeneralError);
     }
@@ -266,7 +269,7 @@ fn reserve_gcm_nonce(key: &[u8]) -> HsmResult<()> {
     // Write-through to the persistent layer. On IO error: roll the in-memory
     // counter back so this reservation never becomes a live nonce. The
     // rollback is unconditional `store` because we still hold the per-key
-    // lock — no concurrent caller for the same key can have made forward
+    // lock вЂ” no concurrent caller for the same key can have made forward
     // progress in the meantime.
     if let Err(e) = persist.record_advance(&fp, current + 1) {
         counter.count.store(current, Ordering::Release);
@@ -286,7 +289,7 @@ fn reserve_gcm_nonce(key: &[u8]) -> HsmResult<()> {
             tracing::warn!(
                 threshold_pct = t,
                 count = new_count,
-                "AES-GCM nonce usage crossed {}% of limit — plan key rotation",
+                "AES-GCM nonce usage crossed {}% of limit вЂ” plan key rotation",
                 t
             );
         }
@@ -323,20 +326,20 @@ pub fn reset_gcm_counter(key: &[u8]) {
 /// its last persisted record is force-flushed to the journal *before* being
 /// removed from the map, so the next caller that encounters the same key
 /// hydrates from the correct value and cannot restart at zero. This closes
-/// the silent-nonce-reuse window that the naïve eviction created (see audit
+/// the silent-nonce-reuse window that the naГЇve eviction created (see audit
 /// finding C2).
 pub fn evict_gcm_counters(max_entries: usize) {
     let persist = gcm_counter::current();
 
     // Single-pass snapshot: collect every entry's (fingerprint, count) AND
     // record which ones are exhausted (past the NIST 2^32 limit) in the
-    // same walk. The previous implementation did three separate scans —
+    // same walk. The previous implementation did three separate scans вЂ”
     // one `retain` to drop exhausted entries, one collect into a counts
     // vector for `select_nth_unstable`, and one re-iteration to find
     // sub-threshold candidates. Each scan locks shards on the dashmap;
     // collapsing to one walk halves the lock traffic on the hot path.
     //
-    // Store the 32-byte fingerprint directly — no Box<[u8]> clone of
+    // Store the 32-byte fingerprint directly вЂ” no Box<[u8]> clone of
     // the raw key (audit perf: evict_gcm_counters).
     let mut snapshot: Vec<([u8; 32], u64)> = Vec::with_capacity(AES_GCM_COUNTERS.len());
     let mut exhausted: Vec<[u8; 32]> = Vec::new();
@@ -369,11 +372,11 @@ pub fn evict_gcm_counters(max_entries: usize) {
 
     // Flush every candidate for eviction first so the on-disk value is at
     // least as large as the in-memory value. If flush fails we keep the entry
-    // — refusing to drop it is strictly safer than dropping with an unflushed
+    // вЂ” refusing to drop it is strictly safer than dropping with an unflushed
     // counter, at the cost of the map staying slightly over budget.
     //
     // Capacity hint: eviction targets `snapshot.len() - max_entries` entries
-    // below the threshold. Pre-sizing avoids the 0→4→8→16→… grow sequence
+    // below the threshold. Pre-sizing avoids the 0в†’4в†’8в†’16в†’вЂ¦ grow sequence
     // on every eviction sweep (runs approximately every `GCM_EVICT_INTERVAL`
     // encrypts once the soft cap is breached).
     let eviction_estimate = snapshot.len().saturating_sub(max_entries);
@@ -431,13 +434,13 @@ pub fn evict_gcm_counters(max_entries: usize) {
                 if streak >= GCM_FLUSH_FAILURE_POISON_THRESHOLD {
                     tracing::error!(
                         streak = streak,
-                        "GCM flush-failure streak exceeded threshold — poisoning key to prevent silent nonce-reuse; operator MUST rotate"
+                        "GCM flush-failure streak exceeded threshold вЂ” poisoning key to prevent silent nonce-reuse; operator MUST rotate"
                     );
                     // Fail-closed: record poison. If that also fails (e.g.
                     // the journal file itself is broken) we log but leave
                     // the in-memory entry in place; subsequent encrypts
                     // under this key will continue to attempt persist via
-                    // `record_advance`, which will also fail and refuse —
+                    // `record_advance`, which will also fail and refuse вЂ”
                     // so fail-closed is preserved even without the poison
                     // marker.
                     if let Err(poison_err) = persist.record_poison(&fp) {
@@ -452,59 +455,8 @@ pub fn evict_gcm_counters(max_entries: usize) {
     }
 }
 
-// Cached parsed RSA private keys (for prehashed RustCrypto path)
-// ============================================================================
-
-/// Bounded LRU cache of parsed `rsa::RsaPrivateKey` instances, keyed by
-/// SHA-256 of the **PKCS#8 DER bytes**. PKCS#8 -> bignum reconstruction is
-/// expensive; this avoids re-parsing for repeated signs of the same key.
-///
-/// Stored under [`PlMutex`] because [`LruCache`] needs `&mut` to record a
-/// hit (which moves the entry to the most-recently-used position). The
-/// critical section is short — a hashmap lookup plus a list-pointer
-/// shuffle — so contention on the mutex is negligible compared with
-/// the cost of falling through to a parse on a miss.
-static RSA_PRIV_CACHE: LazyLock<PlMutex<LruCache<[u8; 32], std::sync::Arc<rsa::RsaPrivateKey>>>> =
-    LazyLock::new(|| {
-        let cap = NonZeroUsize::new(RSA_KEY_CACHE_MAX).expect("RSA_KEY_CACHE_MAX must be non-zero");
-        PlMutex::new(LruCache::new(cap))
-    });
-
-/// Parse a PKCS#8 DER blob into an `rsa::RsaPrivateKey`, consulting the
-/// LRU cache first. Returned as an `Arc` so the caller can hold a clone
-/// past the cache lock without retaining the cache mutex.
-///
-/// The DER bytes are hashed inside a short-lived [`Zeroizing`] scope so
-/// the temporary copy is wiped on drop (audit H2). The `rsa` parse is
-/// also confined to a small scope: the intermediate bignum allocations
-/// dropped along the parse path are released promptly, leaving only
-/// the final `RsaPrivateKey` (held inside the Arc) on the heap.
-fn rsa_priv_from_pkcs8_cached(der: &[u8]) -> HsmResult<std::sync::Arc<rsa::RsaPrivateKey>> {
-    use sha2::Digest;
-
-    // Hash `der` directly. The previous implementation built a
-    // `Zeroizing<Vec<u8>>` copy purely "so the bytes get wiped after
-    // hashing" but the caller still owns the original `der` slice, so
-    // the extra copy added no real wipe guarantee — only an allocation
-    // and a memcpy on the hot path. `Sha256::digest` does not retain
-    // the input.
-    let fp: [u8; 32] = sha2::Sha256::digest(der).into();
-    if let Some(k) = RSA_PRIV_CACHE.lock().get(&fp).cloned() {
-        return Ok(k);
-    }
-    let arc = {
-        use rsa::pkcs8::DecodePrivateKey;
-        let parsed =
-            rsa::RsaPrivateKey::from_pkcs8_der(der).map_err(|_| HsmError::KeyHandleInvalid)?;
-        std::sync::Arc::new(parsed)
-    };
-    RSA_PRIV_CACHE.lock().put(fp, arc.clone());
-    Ok(arc)
-}
-
-=======
 /// Minimum RSA public exponent accepted on the prehashed verify path.
-/// NIST SP 800-56B Rev 3 requires e ≥ 2^16 + 1 for signature verification.
+/// NIST SP 800-56B Rev 3 requires e в‰Ґ 2^16 + 1 for signature verification.
 const MIN_RSA_PUBLIC_EXPONENT: u64 = 65537;
 
 /// Return `true` if the big-endian byte representation `e` encodes an
@@ -512,15 +464,15 @@ const MIN_RSA_PUBLIC_EXPONENT: u64 = 65537;
 ///
 /// Used by RSA encrypt / verify entry points that take raw exponent bytes
 /// directly (i.e. do not flow through [`build_validated_rsa_pubkey`]).
-/// Avoids pulling a full `BigUint` parse onto the hot path — the check
+/// Avoids pulling a full `BigUint` parse onto the hot path вЂ” the check
 /// is a leading-zero strip plus a u64-fits comparison.
 fn exponent_below_minimum(e: &[u8]) -> bool {
     // Strip leading zero bytes (canonical big-endian for non-negative ints).
     let trimmed = match e.iter().position(|&b| b != 0) {
         Some(off) => &e[off..],
-        None => return true, // all zeros → 0 < 65537
+        None => return true, // all zeros в†’ 0 < 65537
     };
-    // Any e ≥ 9 bytes is obviously > u64::MAX, hence > 65537 — accept.
+    // Any e в‰Ґ 9 bytes is obviously > u64::MAX, hence > 65537 вЂ” accept.
     if trimmed.len() > 8 {
         return false;
     }
@@ -555,7 +507,7 @@ fn ed25519_pct(key_pair: &Ed25519KeyPair) -> HsmResult<()> {
 /// path in `generate_ed25519` (stores the seed after PCT). New call sites
 /// that reconstruct an Ed25519 key MUST use this helper, not
 /// `Ed25519KeyPair::from_seed_unchecked` directly, or the PCT invariant is
-/// broken. Verification paths do not need PCT — there is no private key to
+/// broken. Verification paths do not need PCT вЂ” there is no private key to
 /// check.
 fn ed25519_from_seed_checked(seed: &[u8]) -> HsmResult<Ed25519KeyPair> {
     let key_pair =
@@ -567,8 +519,8 @@ fn ed25519_from_seed_checked(seed: &[u8]) -> HsmResult<Ed25519KeyPair> {
 /// Validate an RSA public key for use in the (non-FIPS) prehashed verify path.
 ///
 /// Enforces:
-/// - modulus byte length ≥ 256 (2048-bit minimum)
-/// - exponent ≥ 65537 and odd (NIST SP 800-56B Rev 3)
+/// - modulus byte length в‰Ґ 256 (2048-bit minimum)
+/// - exponent в‰Ґ 65537 and odd (NIST SP 800-56B Rev 3)
 /// - modulus bit length within `MAX_RSA_MODULUS_BITS` (DoS guard)
 fn build_validated_rsa_pubkey(modulus: &[u8], exponent: &[u8]) -> HsmResult<rsa::RsaPublicKey> {
     use rsa::BigUint;
@@ -684,7 +636,7 @@ impl AwsLcBackend {
     ///
     /// Only one persistent counter can be installed per process. A second
     /// call now returns `Err(HsmError::AlreadyInitialized)` instead of
-    /// silently reusing the existing counter — the old swallow-on-conflict
+    /// silently reusing the existing counter вЂ” the old swallow-on-conflict
     /// behaviour was the very anti-pattern
     /// [`AwsLcBackend::try_install_persistent_gcm_counter`] exists to
     /// replace. To swap paths, restart the process.
@@ -822,7 +774,7 @@ impl AwsLcBackend {
     }
 
     /// Returns true if the operation should be treated as FIPS-restricted
-    /// — either because the backend was constructed in FIPS mode, or
+    /// вЂ” either because the backend was constructed in FIPS mode, or
     /// because the per-call `fips_mode` parameter requested it.
     fn effective_fips(&self, op_fips: bool) -> bool {
         self.fips_mode || op_fips
@@ -868,7 +820,7 @@ impl CryptoBackend for AwsLcBackend {
         data: &[u8],
         hash_alg: Option<HashAlg>,
     ) -> HsmResult<Vec<u8>> {
-        // FIPS 140-3 §7.10.2: cryptographic services are disabled until
+        // FIPS 140-3 В§7.10.2: cryptographic services are disabled until
         // the power-on self-test latch has been driven and every KAT has
         // passed against this backend. Other entry points must add the same
         // gate during deployment review (audit finding W3).
@@ -953,7 +905,7 @@ impl CryptoBackend for AwsLcBackend {
         }
         let pub_key = derive_ec_public_key(private_key_bytes, &agreement::ECDH_P256)?;
         let key_pair = EcdsaKeyPair::from_private_key_and_public_key(
-            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             private_key_bytes,
             &pub_key,
         )
@@ -969,11 +921,11 @@ impl CryptoBackend for AwsLcBackend {
         &self,
         public_key_sec1: &[u8],
         data: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
         let pub_key =
-            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, public_key_sec1);
-        Ok(pub_key.verify(data, signature_der).is_ok())
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, public_key_sec1);
+        Ok(pub_key.verify(data, signature).is_ok())
     }
 
     fn ecdsa_p384_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -982,7 +934,7 @@ impl CryptoBackend for AwsLcBackend {
         }
         let pub_key = derive_ec_public_key(private_key_bytes, &agreement::ECDH_P384)?;
         let key_pair = EcdsaKeyPair::from_private_key_and_public_key(
-            &signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+            &signature::ECDSA_P384_SHA384_FIXED_SIGNING,
             private_key_bytes,
             &pub_key,
         )
@@ -998,11 +950,11 @@ impl CryptoBackend for AwsLcBackend {
         &self,
         public_key_sec1: &[u8],
         data: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
         let pub_key =
-            signature::UnparsedPublicKey::new(&signature::ECDSA_P384_SHA384_ASN1, public_key_sec1);
-        Ok(pub_key.verify(data, signature_der).is_ok())
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P384_SHA384_FIXED, public_key_sec1);
+        Ok(pub_key.verify(data, signature).is_ok())
     }
 
     fn ed25519_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
@@ -1150,7 +1102,7 @@ impl CryptoBackend for AwsLcBackend {
         &self,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
         ecdsa_verify_digest(
             public_key_sec1,
@@ -1179,7 +1131,7 @@ impl CryptoBackend for AwsLcBackend {
         &self,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
         ecdsa_verify_digest(
             public_key_sec1,
@@ -1335,6 +1287,7 @@ impl CryptoBackend for AwsLcBackend {
         public_exponent: &[u8],
         plaintext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         if modulus.len() < MIN_RSA_MODULUS_BYTES {
             return Err(HsmError::KeySizeRange);
@@ -1360,7 +1313,12 @@ impl CryptoBackend for AwsLcBackend {
 
         let mut ciphertext = vec![0u8; oaep_key.ciphertext_size()];
         let result = oaep_key
-            .encrypt(oaep_alg, plaintext, &mut ciphertext, None)
+            .encrypt(
+                oaep_alg,
+                plaintext,
+                &mut ciphertext,
+                (!label.is_empty()).then_some(label),
+            )
             .map_err(|_| HsmError::DataLenRange)?;
         Ok(result.to_vec())
     }
@@ -1370,6 +1328,7 @@ impl CryptoBackend for AwsLcBackend {
         private_key_der: &[u8],
         ciphertext: &[u8],
         hash_alg: OaepHash,
+        label: &[u8],
     ) -> HsmResult<Vec<u8>> {
         let oaep_alg = oaep_hash_to_algorithm(&hash_alg);
         let priv_key = awslc_rsa::PrivateDecryptingKey::from_pkcs8(private_key_der)
@@ -1387,7 +1346,12 @@ impl CryptoBackend for AwsLcBackend {
 
         let mut plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(vec![0u8; modulus_len]);
         let plaintext_len = oaep_key
-            .decrypt(oaep_alg, ciphertext, &mut *plaintext, None)
+            .decrypt(
+                oaep_alg,
+                ciphertext,
+                &mut *plaintext,
+                (!label.is_empty()).then_some(label),
+            )
             .map_err(|_| HsmError::EncryptedDataInvalid)?
             .len();
         // Truncate in place, then hand off the inner buffer without copy.
@@ -1539,7 +1503,13 @@ impl CryptoBackend for AwsLcBackend {
         key_to_wrap: &[u8],
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
-        if key_to_wrap.len() % 8 != 0 || key_to_wrap.len() < 16 {
+        let padded = false; // core 0.11.5's trait is RFC 3394 only
+        let len_ok = if padded {
+            !key_to_wrap.is_empty()
+        } else {
+            key_to_wrap.len() % 8 == 0 && key_to_wrap.len() >= 16
+        };
+        if !len_ok {
             return Err(HsmError::DataLenRange);
         }
         let fips = self.effective_fips(fips_mode);
@@ -1552,10 +1522,14 @@ impl CryptoBackend for AwsLcBackend {
 
         let kek = KeyEncryptionKey::new(kw_alg, wrapping_key)
             .map_err(|e| awslc_keysize_range("aes_key_wrap", e))?;
-        let mut output = vec![0u8; key_to_wrap.len() + 8];
-        let result = kek
-            .wrap(key_to_wrap, &mut output)
-            .map_err(|e| awslc_data_invalid("aes_key_wrap", e))?;
+        // RFC 5649 pads up to the next 8-byte block, then adds one more.
+        let mut output = vec![0u8; key_to_wrap.len().div_ceil(8) * 8 + 8];
+        let result = if padded {
+            kek.wrap_with_padding(key_to_wrap, &mut output)
+        } else {
+            kek.wrap(key_to_wrap, &mut output)
+        }
+        .map_err(|e| awslc_data_invalid("aes_key_wrap", e))?;
         Ok(result.to_vec())
     }
 
@@ -1565,7 +1539,9 @@ impl CryptoBackend for AwsLcBackend {
         wrapped_key: &[u8],
         fips_mode: bool,
     ) -> HsmResult<Vec<u8>> {
-        if wrapped_key.len() % 8 != 0 || wrapped_key.len() < 24 {
+        let padded = false; // core 0.11.5's trait is RFC 3394 only
+        let min = if padded { 16 } else { 24 };
+        if wrapped_key.len() % 8 != 0 || wrapped_key.len() < min {
             return Err(HsmError::DataLenRange);
         }
         let fips = self.effective_fips(fips_mode);
@@ -1579,10 +1555,15 @@ impl CryptoBackend for AwsLcBackend {
         let kek = KeyEncryptionKey::new(kw_alg, wrapping_key)
             .map_err(|e| awslc_keysize_range("aes_key_unwrap", e))?;
         let mut output: Zeroizing<Vec<u8>> = Zeroizing::new(vec![0u8; wrapped_key.len() - 8]);
-        let result = kek
-            .unwrap(wrapped_key, &mut *output)
-            .map_err(|e| awslc_encrypted_data_invalid("aes_key_unwrap", e))?;
-        Ok(result.to_vec())
+        let len = if padded {
+            kek.unwrap_with_padding(wrapped_key, &mut *output)
+        } else {
+            kek.unwrap(wrapped_key, &mut *output)
+        }
+        .map_err(|e| awslc_encrypted_data_invalid("aes_key_unwrap", e))?
+        .len();
+        output.truncate(len);
+        Ok(output.to_vec())
     }
 
     // ========================================================================
@@ -1657,6 +1638,182 @@ impl CryptoBackend for AwsLcBackend {
             )
         })
     }
+
+    fn ecdsa_p521_sign(&self, private_key_bytes: &[u8], data: &[u8]) -> HsmResult<Vec<u8>> {
+        if private_key_bytes.len() != 66 {
+            return Err(HsmError::KeyHandleInvalid);
+        }
+        let pub_key = derive_ec_public_key(private_key_bytes, &agreement::ECDH_P521)?;
+        let key_pair = EcdsaKeyPair::from_private_key_and_public_key(
+            &signature::ECDSA_P521_SHA512_FIXED_SIGNING,
+            private_key_bytes,
+            &pub_key,
+        )
+        .map_err(|e| awslc_keyhandle_invalid("ecdsa_p521_sign", e))?;
+        let sig = key_pair
+            .sign(&self.rng, data)
+            .map_err(|e| awslc_data_invalid("ecdsa_p521_sign", e))?;
+        Ok(sig.as_ref().to_vec())
+    }
+
+    fn ecdsa_p521_verify(
+        &self,
+        public_key_sec1: &[u8],
+        data: &[u8],
+        signature: &[u8],
+    ) -> HsmResult<bool> {
+        let pub_key =
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P521_SHA512_FIXED, public_key_sec1);
+        Ok(pub_key.verify(data, signature).is_ok())
+    }
+
+    // aws-lc-rs has no prehashed ECDSA, so, as for P-256/P-384, this runs in
+    // core's RustCrypto code outside the FIPS boundary and is refused in FIPS mode.
+    fn ecdsa_p521_sign_prehashed(
+        &self,
+        private_key_bytes: &[u8],
+        digest: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        if self.fips_mode {
+            return Err(HsmError::MechanismInvalid);
+        }
+        RustCryptoBackend.ecdsa_p521_sign_prehashed(private_key_bytes, digest)
+    }
+
+    fn ecdsa_p521_verify_prehashed(
+        &self,
+        public_key_sec1: &[u8],
+        digest: &[u8],
+        signature: &[u8],
+    ) -> HsmResult<bool> {
+        if self.fips_mode {
+            return Err(HsmError::MechanismInvalid);
+        }
+        RustCryptoBackend.ecdsa_p521_verify_prehashed(public_key_sec1, digest, signature)
+    }
+
+    fn generate_ec_p521_key_pair(&self) -> HsmResult<(RawKeyMaterial, Vec<u8>)> {
+        let private_key = agreement::PrivateKey::generate(&agreement::ECDH_P521)
+            .map_err(|_| HsmError::DeviceMemory)?;
+        let public_key = private_key
+            .compute_public_key()
+            .map_err(|_| HsmError::KeyHandleInvalid)?;
+
+        use aws_lc_rs::encoding::AsBigEndian;
+        use aws_lc_rs::encoding::EcPrivateKeyBin;
+        let priv_bytes: EcPrivateKeyBin = private_key
+            .as_be_bytes()
+            .map_err(|_| HsmError::DataInvalid)?;
+
+        Ok((
+            RawKeyMaterial::new(priv_bytes.as_ref().to_vec()),
+            public_key.as_ref().to_vec(),
+        ))
+    }
+
+    /// The caller owns IV uniqueness here (`CK_GCM_PARAMS`), so the
+    /// random-nonce budget does not apply.
+    fn aes_256_gcm_encrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        Self::assert_fips_aes_keylen(key.len(), self.effective_fips(false))?;
+        let sealing_key = gcm_key(key)?;
+        let nonce =
+            Nonce::try_assume_unique_for_key(iv).map_err(|_| HsmError::MechanismParamInvalid)?;
+        let mut in_out = plaintext.to_vec();
+        sealing_key
+            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
+            .map_err(|e| awslc_data_invalid("aes_256_gcm_encrypt_with_iv", e))?;
+        Ok(in_out)
+    }
+
+    fn aes_256_gcm_decrypt_with_iv(
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        data: &[u8],
+    ) -> HsmResult<Vec<u8>> {
+        Self::assert_fips_aes_keylen(key.len(), self.effective_fips(false))?;
+        let opening_key = gcm_key(key)?;
+        let nonce =
+            Nonce::try_assume_unique_for_key(iv).map_err(|_| HsmError::MechanismParamInvalid)?;
+        let mut work: Zeroizing<Vec<u8>> = Zeroizing::new(data.to_vec());
+        let len = opening_key
+            .open_in_place(nonce, Aad::from(aad), &mut *work)
+            .map_err(|_| HsmError::EncryptedDataInvalid)?
+            .len();
+        work.truncate(len);
+        Ok(std::mem::take(&mut *work))
+    }
+
+    /// ECDH P-521 with HKDF-SHA256, as for P-256/P-384.
+    fn ecdh_p521(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+        okm_len: Option<usize>,
+    ) -> HsmResult<RawKeyMaterial> {
+        let our_public = Zeroizing::new(derive_ec_public_key(
+            private_key_bytes,
+            &agreement::ECDH_P521,
+        )?);
+        let my_private =
+            agreement::PrivateKey::from_private_key(&agreement::ECDH_P521, private_key_bytes)
+                .map_err(|_| HsmError::KeyHandleInvalid)?;
+        let peer_public =
+            agreement::UnparsedPublicKey::new(&agreement::ECDH_P521, peer_public_key_sec1);
+        agreement::agree(&my_private, peer_public, HsmError::GeneralError, |shared| {
+            ecdh_hkdf_derive(
+                shared,
+                okm_len,
+                66,
+                P521_OID,
+                &our_public,
+                peer_public_key_sec1,
+            )
+        })
+    }
+
+    fn ecdh_p256_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        awslc_ecdh_shared_secret(
+            &agreement::ECDH_P256,
+            private_key_bytes,
+            peer_public_key_sec1,
+        )
+    }
+
+    fn ecdh_p384_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        awslc_ecdh_shared_secret(
+            &agreement::ECDH_P384,
+            private_key_bytes,
+            peer_public_key_sec1,
+        )
+    }
+
+    fn ecdh_p521_shared_secret(
+        &self,
+        private_key_bytes: &[u8],
+        peer_public_key_sec1: &[u8],
+    ) -> HsmResult<RawKeyMaterial> {
+        awslc_ecdh_shared_secret(
+            &agreement::ECDH_P521,
+            private_key_bytes,
+            peer_public_key_sec1,
+        )
+    }
 }
 
 // ============================================================================
@@ -1694,6 +1851,33 @@ fn awslc_keysize_range<E: std::fmt::Debug>(op: &str, err: E) -> HsmError {
 // ============================================================================
 
 /// Map an AES key length to its aws-lc-rs cipher algorithm.
+/// An AES-GCM key of any AES size.
+fn gcm_key(key: &[u8]) -> HsmResult<LessSafeKey> {
+    let alg = match key.len() {
+        16 => &aws_lc_rs::aead::AES_128_GCM,
+        24 => &aws_lc_rs::aead::AES_192_GCM,
+        32 => &AES_256_GCM,
+        _ => return Err(HsmError::KeySizeRange),
+    };
+    Ok(LessSafeKey::new(
+        UnboundKey::new(alg, key).map_err(|_| HsmError::KeySizeRange)?,
+    ))
+}
+
+/// Raw ECDH shared secret `Z` (big-endian x-coordinate).
+fn awslc_ecdh_shared_secret(
+    alg: &'static agreement::Algorithm,
+    private_key_bytes: &[u8],
+    peer_public_key_sec1: &[u8],
+) -> HsmResult<RawKeyMaterial> {
+    let my_private = agreement::PrivateKey::from_private_key(alg, private_key_bytes)
+        .map_err(|_| HsmError::KeyHandleInvalid)?;
+    let peer_public = agreement::UnparsedPublicKey::new(alg, peer_public_key_sec1);
+    agreement::agree(&my_private, peer_public, HsmError::ArgumentsBad, |shared| {
+        Ok(RawKeyMaterial::new(shared.to_vec()))
+    })
+}
+
 fn aes_alg_for_key(key: &[u8]) -> HsmResult<&'static cipher::Algorithm> {
     match key.len() {
         16 => Ok(&cipher::AES_128),
@@ -1712,7 +1896,7 @@ fn aes_alg_for_key(key: &[u8]) -> HsmResult<&'static cipher::Algorithm> {
 ///
 /// Note (ECDH-SYMMETRY): the two parties' SEC1 public-key bytes are placed
 /// in lexicographic order rather than `our_pub || peer_pub`, so Alice and
-/// Bob — who see opposite `(our, peer)` orderings — derive the same info
+/// Bob вЂ” who see opposite `(our, peer)` orderings вЂ” derive the same info
 /// string and therefore the same key. The earlier `our || peer` layout
 /// made `ecdh_p256(alice_priv, bob_pub)` and `ecdh_p256(bob_priv, alice_pub)`
 /// produce different keys, breaking the basic ECDH key-agreement contract
@@ -1763,7 +1947,7 @@ fn ecdh_hkdf_derive(
     Ok(RawKeyMaterial::new(std::mem::take(&mut *key_bytes)))
 }
 
-/// Adapter for HKDF output length — aws-lc-rs requires a type implementing `KeyType`.
+/// Adapter for HKDF output length вЂ” aws-lc-rs requires a type implementing `KeyType`.
 struct HkdfLen(usize);
 
 impl hkdf::KeyType for HkdfLen {
@@ -1781,16 +1965,16 @@ fn oaep_hash_to_algorithm(hash_alg: &OaepHash) -> &'static awslc_rsa::OaepAlgori
     }
 }
 
-/// AES-CTR encrypt/decrypt (symmetric — same operation for both directions).
+/// AES-CTR encrypt/decrypt (symmetric вЂ” same operation for both directions).
 ///
-/// # ⚠️ Nonce / IV reuse warning
+/// # вљ пёЏ Nonce / IV reuse warning
 ///
 /// AES-CTR is a stream cipher: encrypting *any two* distinct plaintexts
 /// under the **same `(key, iv)` pair** XORs the two plaintexts together
 /// in the ciphertext stream, catastrophically destroying confidentiality
 /// (and also revealing the keystream so an attacker can forge or modify
 /// either message). Callers MUST guarantee a fresh, non-repeating IV per
-/// encryption under each key — typically a random 128-bit value, or a
+/// encryption under each key вЂ” typically a random 128-bit value, or a
 /// monotonic counter prefixed with a per-key nonce-half.
 ///
 /// AES-CTR has no built-in nonce-reuse detection and no authentication
@@ -2072,9 +2256,9 @@ impl AwsLcBackend {
         _op_fips: bool,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
-        self.ecdsa_p256_verify_prehashed(public_key_sec1, digest, signature_der)
+        self.ecdsa_p256_verify_prehashed(public_key_sec1, digest, signature)
     }
 
     /// Same as [`Self::ecdsa_p384_sign_prehashed`]; `op_fips` changes nothing.
@@ -2093,9 +2277,9 @@ impl AwsLcBackend {
         _op_fips: bool,
         public_key_sec1: &[u8],
         digest: &[u8],
-        signature_der: &[u8],
+        signature: &[u8],
     ) -> HsmResult<bool> {
-        self.ecdsa_p384_verify_prehashed(public_key_sec1, digest, signature_der)
+        self.ecdsa_p384_verify_prehashed(public_key_sec1, digest, signature)
     }
 }
 
@@ -2302,12 +2486,12 @@ mod tests {
     }
 
     // ====================================================================
-    // H1 — flush-failure streak → poison
+    // H1 вЂ” flush-failure streak в†’ poison
     // ====================================================================
 
     /// Exercising the streak poison path end-to-end is awkward because it
     /// needs the process-global `PERSIST` installed as a failing-flush
-    /// variant. Instead we test the streak→poison decision in isolation
+    /// variant. Instead we test the streakв†’poison decision in isolation
     /// by calling the eviction routine against a counter whose persistence
     /// layer always errors on flush, via a directly-constructed entry.
     ///
@@ -2413,7 +2597,7 @@ mod tests {
             .is_ok();
         assert!(ok, "CAS advance should succeed in a single-threaded setup");
 
-        // Simulate persist failure → rollback CAS.
+        // Simulate persist failure в†’ rollback CAS.
         let _ =
             counter
                 .count
@@ -2478,7 +2662,7 @@ mod tests {
     fn rsa_pkcs1v15_sign_rejects_before_post_in_fips_mode() {
         std::env::remove_var("CRATON_HSM_REQUIRE_FIPS");
         let b = AwsLcBackend::new_fips().expect("non-strict path must construct");
-        // Synthetic key bytes — the gate must trigger before parsing.
+        // Synthetic key bytes вЂ” the gate must trigger before parsing.
         let err = b
             .rsa_pkcs1v15_sign(&[0u8; 1], b"data", Some(HashAlg::Sha256))
             .expect_err("FIPS POST gate must reject");

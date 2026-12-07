@@ -102,10 +102,10 @@ fn rsa_2048_oaep_roundtrip() {
     for hash in [OaepHash::Sha256, OaepHash::Sha384] {
         let plaintext = b"RSA-OAEP small payload";
         let ct = be
-            .rsa_oaep_encrypt(&n, &e, plaintext, hash)
+            .rsa_oaep_encrypt(&n, &e, plaintext, hash, b"")
             .expect("oaep encrypt");
         let pt = be
-            .rsa_oaep_decrypt(&priv_der, &ct, hash)
+            .rsa_oaep_decrypt(&priv_der, &ct, hash, b"")
             .expect("oaep decrypt");
         assert_eq!(pt, plaintext);
     }
@@ -118,9 +118,9 @@ fn rsa_2048_oaep_wrong_key_rejected() {
     let be = backend();
     let plaintext = b"for key A";
     let ct = be
-        .rsa_oaep_encrypt(&n_a, &e_a, plaintext, OaepHash::Sha256)
+        .rsa_oaep_encrypt(&n_a, &e_a, plaintext, OaepHash::Sha256, b"")
         .unwrap();
-    let res = be.rsa_oaep_decrypt(&priv_der_b, &ct, OaepHash::Sha256);
+    let res = be.rsa_oaep_decrypt(&priv_der_b, &ct, OaepHash::Sha256, b"");
     assert!(res.is_err(), "OAEP decrypt with wrong key must fail");
 }
 
@@ -169,4 +169,27 @@ fn rsa_4096_pss_sign_verify() {
     assert!(be
         .rsa_pss_verify(&n, &e, b"4096-bit PSS", &sig, HashAlg::Sha512)
         .unwrap());
+}
+
+#[test]
+fn rsa_oaep_label_is_bound_into_the_ciphertext() {
+    let (priv_der, n, e) = gen_rsa_2048();
+    let be = backend();
+    let ct = be
+        .rsa_oaep_encrypt(&n, &e, b"labelled", OaepHash::Sha256, b"label")
+        .unwrap();
+    assert_eq!(
+        be.rsa_oaep_decrypt(&priv_der, &ct, OaepHash::Sha256, b"label")
+            .unwrap(),
+        b"labelled"
+    );
+    assert!(be
+        .rsa_oaep_decrypt(&priv_der, &ct, OaepHash::Sha256, b"")
+        .is_err());
+    // Core's software OAEP agrees on the encoding.
+    assert_eq!(
+        craton_hsm::crypto::sign::rsa_oaep_decrypt(&priv_der, &ct, OaepHash::Sha256, b"label")
+            .unwrap(),
+        b"labelled"
+    );
 }

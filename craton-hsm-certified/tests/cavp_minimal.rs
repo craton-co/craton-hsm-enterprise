@@ -14,11 +14,10 @@ use craton_hsm::crypto::awslc_backend::AwsLcBackend;
 use craton_hsm::crypto::backend::CryptoBackend;
 use craton_hsm::crypto::sign::HashAlg;
 use craton_hsm_certified::acvp::{
-    der_encode_ecdsa_sig, sec1_uncompressed, CAVP_AES256_GCM_CT, CAVP_AES256_GCM_IV,
-    CAVP_AES256_GCM_KEY, CAVP_AES256_GCM_PT, CAVP_AES256_GCM_TAG, CAVP_ECDSA_P256_MSG,
-    CAVP_ECDSA_P256_QX, CAVP_ECDSA_P256_QY, CAVP_ECDSA_P256_R, CAVP_ECDSA_P256_S,
-    CAVP_ECDSA_P384_MSG, CAVP_ECDSA_P384_QX, CAVP_ECDSA_P384_QY, CAVP_ECDSA_P384_R,
-    CAVP_ECDSA_P384_S,
+    sec1_uncompressed, CAVP_AES256_GCM_CT, CAVP_AES256_GCM_IV, CAVP_AES256_GCM_KEY,
+    CAVP_AES256_GCM_PT, CAVP_AES256_GCM_TAG, CAVP_ECDSA_P256_MSG, CAVP_ECDSA_P256_QX,
+    CAVP_ECDSA_P256_QY, CAVP_ECDSA_P256_R, CAVP_ECDSA_P256_S, CAVP_ECDSA_P384_MSG,
+    CAVP_ECDSA_P384_QX, CAVP_ECDSA_P384_QY, CAVP_ECDSA_P384_R, CAVP_ECDSA_P384_S,
 };
 
 // ----------------------------------------------------------------------------
@@ -102,8 +101,8 @@ fn cavp_hmac_sha256_rfc4231_tc1() {
 fn cavp_ecdsa_p256_verify_rfc6979_sample() {
     let backend = AwsLcBackend;
     let pubkey = sec1_uncompressed(CAVP_ECDSA_P256_QX, CAVP_ECDSA_P256_QY);
-    let sig = der_encode_ecdsa_sig(CAVP_ECDSA_P256_R, CAVP_ECDSA_P256_S)
-        .expect("RFC 6979 P-256 (r,s) must encode within the 16 MiB DER limit");
+    // PKCS#11 ECDSA signatures are raw r||s (v3.2 §2.3.1), not DER.
+    let sig = [CAVP_ECDSA_P256_R, CAVP_ECDSA_P256_S].concat();
 
     let ok = backend
         .ecdsa_p256_verify(&pubkey, CAVP_ECDSA_P256_MSG, &sig)
@@ -129,8 +128,8 @@ fn cavp_ecdsa_p256_verify_rfc6979_sample() {
 fn cavp_ecdsa_p384_verify_rfc6979_sample() {
     let backend = AwsLcBackend;
     let pubkey = sec1_uncompressed(CAVP_ECDSA_P384_QX, CAVP_ECDSA_P384_QY);
-    let sig = der_encode_ecdsa_sig(CAVP_ECDSA_P384_R, CAVP_ECDSA_P384_S)
-        .expect("RFC 6979 P-384 (r,s) must encode within the 16 MiB DER limit");
+    // PKCS#11 ECDSA signatures are raw r||s (v3.2 §2.3.1), not DER.
+    let sig = [CAVP_ECDSA_P384_R, CAVP_ECDSA_P384_S].concat();
 
     let ok = backend
         .ecdsa_p384_verify(&pubkey, CAVP_ECDSA_P384_MSG, &sig)
