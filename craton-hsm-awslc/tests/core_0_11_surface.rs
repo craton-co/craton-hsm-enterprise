@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Craton Software Company
-//! The core 0.12 trait surface on OpenSSL, cross-checked against core's
+//! The core 0.11.5 trait surface on AWS-LC, cross-checked against core's
 //! software implementations: raw `r || s` ECDSA, P-521, raw ECDH `Z`, GCM
 //! with a caller IV and AAD, the OAEP label, and RFC 3394 key wrap.
 
 use craton_hsm::crypto::backend::CryptoBackend;
 use craton_hsm::crypto::sign::OaepHash;
 use craton_hsm::crypto::{derive, encrypt, keygen, sign, wrap};
-use craton_hsm_openssl::OpenSslBackend;
+use craton_hsm_awslc::AwsLcBackend;
 
 #[test]
 fn ecdsa_signatures_are_raw_and_interoperate_with_core() {
-    let be = OpenSslBackend;
+    let be = AwsLcBackend::new();
     let (sk, pk) = keygen::generate_ec_p256_key_pair().unwrap();
     let sig = be.ecdsa_p256_sign(sk.as_bytes(), b"msg").unwrap();
     assert_eq!(sig.len(), 64);
@@ -38,7 +38,7 @@ fn ecdsa_signatures_are_raw_and_interoperate_with_core() {
 
 #[test]
 fn ecdh_matches_core() {
-    let be = OpenSslBackend;
+    let be = AwsLcBackend::new();
     let (a, a_pub) = keygen::generate_ec_p521_key_pair().unwrap();
     let (b, b_pub) = keygen::generate_ec_p521_key_pair().unwrap();
     assert_eq!(
@@ -59,11 +59,20 @@ fn ecdh_matches_core() {
             .unwrap()
             .as_bytes()
     );
+    // Both parties of the HKDF-based derivation agree.
+    assert_eq!(
+        be.ecdh_p521(a.as_bytes(), &b_pub, Some(32))
+            .unwrap()
+            .as_bytes(),
+        be.ecdh_p521(b.as_bytes(), &a_pub, Some(32))
+            .unwrap()
+            .as_bytes()
+    );
 }
 
 #[test]
 fn gcm_with_iv_and_aad_matches_core() {
-    let be = OpenSslBackend;
+    let be = AwsLcBackend::new();
     let iv = [3u8; 12];
     // Core 0.11.5 takes 256-bit GCM keys only.
     for len in [32] {
@@ -88,10 +97,19 @@ fn gcm_with_iv_and_aad_matches_core() {
 
 #[test]
 fn oaep_label_is_bound() {
-    let be = OpenSslBackend;
-    let (der, n, e) = be.generate_rsa_key_pair(2048, false).unwrap();
+    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::traits::PublicKeyParts;
+    let k = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    let der = k.to_pkcs8_der().unwrap();
+    let be = AwsLcBackend::new();
     let ct = be
-        .rsa_oaep_encrypt(&n, &e, b"pt", OaepHash::Sha256, b"L")
+        .rsa_oaep_encrypt(
+            &k.n().to_bytes_be(),
+            &k.e().to_bytes_be(),
+            b"pt",
+            OaepHash::Sha256,
+            b"L",
+        )
         .unwrap();
     assert_eq!(
         be.rsa_oaep_decrypt(der.as_bytes(), &ct, OaepHash::Sha256, b"L")
@@ -105,7 +123,7 @@ fn oaep_label_is_bound() {
 
 #[test]
 fn key_wrap_matches_core() {
-    let be = OpenSslBackend;
+    let be = AwsLcBackend::new();
     let kek = [0x11u8; 32];
     for len in [16, 40] {
         let target: Vec<u8> = (0..len as u8).collect();
