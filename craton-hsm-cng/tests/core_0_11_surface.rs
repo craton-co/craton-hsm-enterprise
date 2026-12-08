@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Craton Software Company
-//! The core 0.12 trait additions on CNG, cross-checked against core's
+//! The core 0.11.5 trait additions on CNG, cross-checked against core's
 //! software implementations: P-521, raw ECDH `Z`, GCM with a caller IV and
 //! AAD, and RFC 3394 key wrap.
 
