@@ -82,7 +82,7 @@ We follow a **90-day disclosure policy**. If a fix requires more time, we will n
 
 | Version | Supported |
 |---------|-----------|
-| 0.1.x   | Yes       |
+| 0.2.x   | Yes       |
 
 We support only the latest published version. Users are encouraged to stay up to date.
 
@@ -133,7 +133,7 @@ Craton HSM module appears on the [NIST validated modules list](https://csrc.nist
 - **LDAP integration**: Requires correct server-side configuration with TLS and access controls. Connection pool is bounded to prevent resource exhaustion.
 - **Dual-control approvals**: Both requester and approver must have valid user IDs. Anonymous approvals are rejected.
 - **Local PIN store**: Intended for testing and development only. Use LDAP or certificate authentication in production.
-- **Certificate revocation (authoritative statement)**: Only static (pre-loaded) DER-encoded CRLs are supported in `0.1.x`. HTTP-based CRL distribution point (CDP) fetching and OCSP (RFC 6960) are **not implemented** — neither live nor stapled. Operators must refresh CRL data out-of-band (cron, config-management, sidecar) and restart / reload the auth service to pick up new revocations. CRL cryptographic signatures are verified against configured trusted roots; CRL freshness is enforced via `thisUpdate`/`nextUpdate` validation. Expired CRLs and CRLs with unverifiable signatures are rejected (fail-closed). See [OPERATIONS.md §3](OPERATIONS.md) for refresh procedures. This is the single canonical statement; [HARDENING.md](HARDENING.md) and [DEPLOYMENT.md](DEPLOYMENT.md) link here rather than restating it.
+- **Certificate revocation (authoritative statement)**: Only static (pre-loaded) DER-encoded CRLs are supported in `0.2.x`. HTTP-based CRL distribution point (CDP) fetching and OCSP (RFC 6960) are **not implemented** — neither live nor stapled. Operators must refresh CRL data out-of-band (cron, config-management, sidecar) and restart / reload the auth service to pick up new revocations. CRL cryptographic signatures are verified against configured trusted roots; CRL freshness is enforced via `thisUpdate`/`nextUpdate` validation. Expired CRLs and CRLs with unverifiable signatures are rejected (fail-closed). See [OPERATIONS.md §3](OPERATIONS.md) for refresh procedures. This is the single canonical statement; [HARDENING.md](HARDENING.md) and [DEPLOYMENT.md](DEPLOYMENT.md) link here rather than restating it.
 
 ### craton-hsm-cluster
 
@@ -143,11 +143,11 @@ Craton HSM module appears on the [NIST validated modules list](https://csrc.nist
 - **Snapshot integrity**: Snapshots carry a `CRATON-SNAP-v1` HMAC-SHA256 footer; loading without a matching `cluster_secret` fails closed with `StorageError::SnapshotIntegrityFailure`.
 - **Vote rate limit**: per-peer `RequestVote` token-bucket rate limiter (default 3 / 5 s) prevents Sybil-style election flooding.
 - **Leader lease**: `RaftNode::leader_lease_is_valid(now_ms)` gates linearizable reads using a monotonic clock; stale partitioned-out leaders no longer serve reads. Term arithmetic saturates rather than panicking.
-- **Membership change**: single-server membership change is implemented (`propose_config_change`, etc.). **Joint-consensus membership change is not implemented in `0.1.x`.**
+- **Membership change**: single-server membership change is implemented (`propose_config_change`, etc.). **Joint-consensus membership change is not implemented in `0.2.x`.**
 
 ### craton-hsm-infineon / craton-hsm-nxp
 
-- These crates are 🚧 **in progress** in `0.1.x` and ship `publish = false`. Both must not be used as a basis for production security guarantees yet.
+- These crates are 🚧 **in progress** in `0.2.x` and ship `publish = false`. Both must not be used as a basis for production security guarantees yet.
 - `craton-hsm-nxp`: every `--features hw` cryptographic operation is a stub today. `key_import_private` and friends return `HsmError::FunctionNotSupported`. The non-`hw` build returns `HSE_ERR_NOT_IMPLEMENTED`.
 - `craton-hsm-infineon`: sign/verify/encrypt under `--features hw` use hardcoded placeholder TPM handles (`0x8100_0001..0x8100_0004`). The `#[repr(C)]` FFI structs in `src/ffi.rs` are placeholders; linking against a real `libtss2-esys` is undefined behavior until the FFI is finished.
 - Full hardware integration requires vendor SDKs **and** independent security review.

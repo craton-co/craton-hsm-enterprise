@@ -187,9 +187,9 @@ jobs:
       - name: Test craton-hsm-cloud
         run: cargo test -p craton-hsm-cloud
       - name: Test craton-hsm-nxp
-        run: cargo test -p craton-hsm-nxp
+        run: cargo test -p craton-hsm-nxp --features stub
       - name: Test craton-hsm-infineon
-        run: cargo test -p craton-hsm-infineon
+        run: cargo test -p craton-hsm-infineon --features stub
 
   fips:
     name: FIPS tests

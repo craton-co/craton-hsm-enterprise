@@ -167,7 +167,7 @@ docker run -d --name craton-hsmd \
     -e CRATON_HSM_CLUSTER_SECRET_FILE=/run/secrets/cluster_secret \
     -v /srv/craton-hsm/secrets/cluster_secret:/run/secrets/cluster_secret:ro \
     -p 5696:5696 -p 8443:8443 -p 9443:9443 \
-    ghcr.io/craton-co/craton-hsmd:0.1.1
+    ghcr.io/craton-co/craton-hsmd:0.2.0
 ```
 
 Host bind-mount `/srv/craton-hsm/data` must live on an encrypted filesystem. Do not bake secrets into the image.
@@ -273,7 +273,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
         - name: craton-hsmd
-          image: ghcr.io/craton-co/craton-hsmd:0.1.1
+          image: ghcr.io/craton-co/craton-hsmd:0.2.0
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/craton-hsm/config.toml"]
           ports:

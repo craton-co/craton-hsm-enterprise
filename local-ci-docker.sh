@@ -121,7 +121,7 @@ job_body() {
             echo "cargo check -p craton-hsm-cloud --no-default-features && cargo check -p craton-hsm-cloud --features mock-insecure-do-not-ship && cargo check -p craton-hsm-awslc --features fips && cargo check -p craton-hsm-auth --features ldap-auth && cargo check -p craton-hsm-auth --features cert-auth && cargo check -p craton-hsm-auth --features oidc-auth && cargo check -p craton-hsm-kmip --features insecure-static-token"
             ;;
         test-features)
-            echo "cargo test -p craton-hsm-auth --features cert-auth && cargo test -p craton-hsm-auth --features oidc-auth && cargo test -p craton-hsm-auth --features ldap-auth && cargo test -p craton-hsm-cluster && cargo test -p craton-hsm-kmip && cargo test -p craton-hsm-kmip --features insecure-static-token && cargo test -p craton-hsm-pkcs11 && cargo test -p craton-hsm-certified && cargo test -p craton-hsm-cloud && cargo test -p craton-hsm-nxp && cargo test -p craton-hsm-infineon"
+            echo "cargo test -p craton-hsm-auth --features cert-auth && cargo test -p craton-hsm-auth --features oidc-auth && cargo test -p craton-hsm-auth --features ldap-auth && cargo test -p craton-hsm-cluster && cargo test -p craton-hsm-kmip && cargo test -p craton-hsm-kmip --features insecure-static-token && cargo test -p craton-hsm-pkcs11 && cargo test -p craton-hsm-certified && cargo test -p craton-hsm-cloud && cargo test -p craton-hsm-nxp --features stub && cargo test -p craton-hsm-infineon --features stub"
             ;;
         cross-aarch64)
             echo "rustup target add aarch64-unknown-linux-gnu && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo check --target aarch64-unknown-linux-gnu -p craton-hsm-openssl -p craton-hsm-awslc --no-default-features"

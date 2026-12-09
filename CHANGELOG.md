@@ -7,7 +7,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 Follow-up to the craton-hsm December 2026 security audit.
+
+### Added
+- Tag-driven workspace crate versioning in `.github/workflows/release.yml`: pushing a `vX.Y.Z` tag sets `[workspace.package].version` in `Cargo.toml` and refreshes `Cargo.lock` before building release artifacts and SBOMs.
 
 ### Changed
 - Built against `craton-hsm` 0.11.5. Every backend implements its new
@@ -177,7 +182,8 @@ Follow-up to the craton-hsm December 2026 security audit.
 - `craton-hsm-cng`: Windows CNG backend stub
 - Business Source License 1.1 (change date 2030-03-13 to Apache 2.0)
 
-[Unreleased]: https://github.com/craton-co/craton-hsm-enterprise/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/craton-co/craton-hsm-enterprise/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/craton-co/craton-hsm-enterprise/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/craton-co/craton-hsm-enterprise/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/craton-co/craton-hsm-enterprise/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/craton-co/craton-hsm-enterprise/releases/tag/v0.1.0

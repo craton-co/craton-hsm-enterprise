@@ -773,11 +773,16 @@ fn interpret_verify_result(r: Result<bool, openssl::error::ErrorStack>) -> HsmRe
             if e.errors().is_empty() {
                 return verify_internal_error(e);
             }
-            // Only collapse to `Ok(false)` when every entry in the error
-            // stack is a known "signature did not verify" reason code; any
-            // unrecognised reason is treated as an internal error and
-            // propagated as `HsmError::GeneralError`.
-            if e.errors().iter().all(is_bad_signature_reason) {
+            // Only collapse to `Ok(false)` when the stack contains a known
+            // "signature did not verify" reason code and any other entries are
+            // OpenSSL 3 provider/EVP wrapper frames around it; any unrecognised
+            // reason is treated as an internal error and propagated as
+            // `HsmError::GeneralError`.
+            if e.errors().iter().any(is_bad_signature_reason)
+                && e.errors()
+                    .iter()
+                    .all(|err| is_bad_signature_reason(err) || is_provider_verify_wrapper(err))
+            {
                 return Ok(false);
             }
             verify_internal_error(e)
@@ -814,6 +819,21 @@ fn is_bad_signature_reason(e: &openssl::error::Error) -> bool {
         | 135 // RSA_R_SLEN_RECOVERY_FAILED
         | 136 // RSA_R_SLEN_CHECK_FAILED
         | 138 // RSA_R_INVALID_PADDING
+        | 158 // RSA_R_DIGEST_DOES_NOT_MATCH
+    )
+}
+
+/// OpenSSL 3.x provider-layer wrapper frames pushed around a bad-signature
+/// error from `EVP_PKEY_verify`.
+#[inline]
+fn is_provider_verify_wrapper(e: &openssl::error::Error) -> bool {
+    matches!(
+        (e.library(), e.reason()),
+        (Some("Provider routines"), Some("RSA lib"))
+            | (
+                Some("digital envelope routines"),
+                Some("provider signature failure")
+            )
     )
 }
 

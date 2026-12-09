@@ -131,7 +131,7 @@ let key: [u8; 32] = [0u8; 32]; // in practice, a zeroizing secret loaded out-of-
 let _meta = sign_binary_file(
     std::path::Path::new("target/release/craton-hsmd"),
     &key,
-    /* module_version */ "0.1.0",
+    /* module_version */ "0.2.0",
     /* build_timestamp */ "2026-03-26T00:00:00Z",
     /* git_commit */ "0000000",
     /* hmac_key_id */ "k1",

@@ -1857,6 +1857,7 @@ mod tests {
 
     #[test]
     fn decrypt_below_min_decryption_version() {
+        crate::_enable_mock_for_tests();
         let cfg = VaultTransitConfig {
             hsm_addr: "x".into(),
             default_key_type: VaultKeyType::Aes256Gcm96,
@@ -1904,6 +1905,7 @@ mod tests {
 
     #[test]
     fn encrypt_below_min_encryption_version() {
+        crate::_enable_mock_for_tests();
         let cfg = VaultTransitConfig {
             hsm_addr: "x".into(),
             default_key_type: VaultKeyType::Aes256Gcm96,

@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-auth"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "base64",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-awslc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "craton-hsm",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-certified"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "craton-hsm",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-cloud"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dashmap",
  "hkdf",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-cluster"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dashmap",
  "hmac 0.12.1",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-cng"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craton-hsm",
  "ed25519-dalek 2.2.0",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-infineon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craton-hsm",
  "tracing",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-kmip"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craton-hsm",
  "dashmap",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-nxp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craton-hsm",
  "serial_test",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-openssl"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craton-hsm",
  "dashmap",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "craton-hsm-pkcs11"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "craton-hsm",
  "cryptoki",

@@ -439,6 +439,13 @@ impl SessionPool {
 static CONTEXTS: Mutex<Vec<(std::path::PathBuf, Arc<Pkcs11>)>> = Mutex::new(Vec::new());
 
 fn shared_context(library_path: &std::path::Path) -> HsmResult<Arc<Pkcs11>> {
+    // Reject empty path before dlopen(""): on Linux/glibc, dlopen("") opens
+    // the current executable and cryptoki panics looking up C_GetFunctionList.
+    if library_path.as_os_str().is_empty() {
+        return Err(HsmError::ConfigError(
+            "PKCS#11 library_path must not be empty".to_string(),
+        ));
+    }
     // A bare name the loader resolves (e.g. "libsofthsm2.so") cannot be canonicalised.
     let key = std::fs::canonicalize(library_path).unwrap_or_else(|_| library_path.to_path_buf());
     let mut contexts = CONTEXTS.lock();

@@ -318,7 +318,7 @@ See [FIPS_CERTIFICATION_PLAN.md](FIPS_CERTIFICATION_PLAN.md) for the full bounda
 
 **Symptom**: `/readyz` reports degraded; logs show `CRL nextUpdate has passed`.
 
-**Fix**: Load a fresh CRL. The `0.1.x` series does not support HTTP CDP or OCSP fetching; operators must refresh CRLs out of band and reload. See [OPERATIONS.md](OPERATIONS.md) for the refresh procedure and [SECURITY.md](SECURITY.md) for the known limitation.
+**Fix**: Load a fresh CRL. The `0.2.x` series does not support HTTP CDP or OCSP fetching; operators must refresh CRLs out of band and reload. See [OPERATIONS.md](OPERATIONS.md) for the refresh procedure and [SECURITY.md](SECURITY.md) for the known limitation.
 
 ### 7.2 Cert chain does not verify despite apparent validity
 

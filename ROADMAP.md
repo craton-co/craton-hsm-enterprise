@@ -2,7 +2,7 @@
 
 **Status legend:** ✅ shipped · 🚧 in progress · 📋 planned
 
-## Current (v0.1.2 — Available)
+## Current (v0.2.0 — Available)
 
 ### craton-hsm-awslc — FIPS-Validated Crypto Backend ✅
 - Full `CryptoBackend` trait implementation (26 methods) using aws-lc-rs
@@ -76,7 +76,7 @@
 - Secure boot chain integration
 - **Prerequisites**: NXP HSE firmware SDK, S32 Design Studio or GCC ARM toolchain
 - Default build is a software stub; `hw` feature flag enables hardware path (pre-release)
-- **Current `0.1.x` gap (🚧 in progress):** the `--features hw` path is non-functional. `key_import_private` returns `HsmError::FunctionNotSupported`; every other `hw`-gated cryptographic op is a stub. The crate ships `publish = false` in `Cargo.toml` until the HSE FFI wiring lands.
+- **Current `0.2.x` gap (🚧 in progress):** the `--features hw` path is non-functional. `key_import_private` returns `HsmError::FunctionNotSupported`; every other `hw`-gated cryptographic op is a stub. The crate ships `publish = false` in `Cargo.toml` until the HSE FFI wiring lands.
 
 ### craton-hsm-infineon — Infineon OPTIGA TPM 2.0 🚧
 - **Target hardware**: Infineon SLB 9670 (discrete TPM), SLB 9672 (firmware TPM), OPTIGA Trust M
@@ -87,7 +87,7 @@
 - Platform attestation support
 - **Prerequisites**: TSS ESAPI library, tpm2-tools
 - Default build is a software stub; `hw` feature flag enables hardware path (pre-release)
-- **Current `0.1.x` gap (🚧 in progress):** under `--features hw`, sign/verify/encrypt use hardcoded placeholder TPM handles (`0x8100_0001..0x8100_0004`) **and** the `#[repr(C)]` FFI structs in `src/ffi.rs` are placeholders. Linking against a real `libtss2-esys` against the current FFI definitions is undefined behavior. The crate ships `publish = false` until the FFI is reconciled with upstream `tpm2-tss`.
+- **Current `0.2.x` gap (🚧 in progress):** under `--features hw`, sign/verify/encrypt use hardcoded placeholder TPM handles (`0x8100_0001..0x8100_0004`) **and** the `#[repr(C)]` FFI structs in `src/ffi.rs` are placeholders. Linking against a real `libtss2-esys` against the current FFI definitions is undefined behavior. The crate ships `publish = false` until the FFI is reconciled with upstream `tpm2-tss`.
 
 ---
 

@@ -1,4 +1,4 @@
-# Run GitHub CI pipeline locally in Docker (Windows / PowerShell)
+﻿# Run GitHub CI pipeline locally in Docker (Windows / PowerShell)
 # Usage:
 #   .\local-ci-docker.ps1                      # all jobs in 2 containers (misc + tests, parallel)
 #   .\local-ci-docker.ps1 -JobName check       # one job in a disposable container
@@ -123,7 +123,7 @@ function Get-JobBody {
         "msrv"               { return "cargo check --workspace --locked --exclude craton-hsm-infineon --exclude craton-hsm-nxp && cargo check -p craton-hsm-infineon --features stub --locked && cargo check -p craton-hsm-nxp --features stub --locked" }
         "fips"               { return "cargo test -p craton-hsm-awslc --features fips" }
         "features"           { return "cargo check -p craton-hsm-cloud --no-default-features && cargo check -p craton-hsm-cloud --features mock-insecure-do-not-ship && cargo check -p craton-hsm-awslc --features fips && cargo check -p craton-hsm-auth --features ldap-auth && cargo check -p craton-hsm-auth --features cert-auth && cargo check -p craton-hsm-auth --features oidc-auth && cargo check -p craton-hsm-kmip --features insecure-static-token" }
-        "test-features"      { return "cargo test -p craton-hsm-auth --features cert-auth && cargo test -p craton-hsm-auth --features oidc-auth && cargo test -p craton-hsm-auth --features ldap-auth && cargo test -p craton-hsm-cluster && cargo test -p craton-hsm-kmip && cargo test -p craton-hsm-kmip --features insecure-static-token && cargo test -p craton-hsm-pkcs11 && cargo test -p craton-hsm-certified && cargo test -p craton-hsm-cloud && cargo test -p craton-hsm-nxp && cargo test -p craton-hsm-infineon" }
+        "test-features"      { return "cargo test -p craton-hsm-auth --features cert-auth && cargo test -p craton-hsm-auth --features oidc-auth && cargo test -p craton-hsm-auth --features ldap-auth && cargo test -p craton-hsm-cluster && cargo test -p craton-hsm-kmip && cargo test -p craton-hsm-kmip --features insecure-static-token && cargo test -p craton-hsm-pkcs11 && cargo test -p craton-hsm-certified && cargo test -p craton-hsm-cloud && cargo test -p craton-hsm-nxp --features stub && cargo test -p craton-hsm-infineon --features stub" }
         "cross-aarch64"      { return "rustup target add aarch64-unknown-linux-gnu && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo check --target aarch64-unknown-linux-gnu -p craton-hsm-openssl --features vendored -p craton-hsm-awslc --no-default-features" }
         "coverage"           { return "rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --locked && cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info && cargo llvm-cov report --fail-under-lines 85" }
         "miri"               {

@@ -52,7 +52,7 @@ See [BUILDING.md](BUILDING.md) for full build instructions and feature flag refe
 
 ## Known Limitations
 
-These are the headline gaps in `0.1.x` that operators must be aware of before deployment. Each item links to the canonical reference.
+These are the headline gaps in `0.2.x` that operators must be aware of before deployment. Each item links to the canonical reference.
 
 1. **FIPS 140-3 module certification is in progress, not yet awarded.** AWS-LC (the underlying crypto library) is FIPS-validated (CMVP #4759); the Craton HSM module itself has not yet been submitted to CMVP. See [FIPS_CERTIFICATION_PLAN.md](FIPS_CERTIFICATION_PLAN.md).
 2. **NXP HSE backend (`craton-hsm-nxp`)** is 🚧 in progress. The `hw` feature is non-functional — `key_import_private` and most other hardware operations return `FunctionNotSupported`. The crate ships `publish = false` and must not be relied on for production.

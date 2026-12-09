@@ -90,14 +90,14 @@ _No emeritus maintainers yet._
 
 ## Release Process
 
-Releases are cut from `main` by a core-team member. Patch releases (0.1.x
-→ 0.1.x+1) may skip the release-branch step for low-risk fixes; minor and
+Releases are cut from `main` by a core-team member. Patch releases (0.2.x
+→ 0.2.x+1) may skip the release-branch step for low-risk fixes; minor and
 major releases always use a release branch.
 
 1. **Cut the release branch** from a green `main`:
-   `git switch -c release/0.1.<N>`.
+   `git switch -c release/0.2.<N>`.
 2. **Update `CHANGELOG.md`**: move entries from `## [Unreleased]` into a
-   new dated version heading (`## [0.1.<N>] - YYYY-MM-DD`); leave
+   new dated version heading (`## [0.2.<N>] - YYYY-MM-DD`); leave
    `[Unreleased]` empty; update the compare-URL footer links.
 3. **Verify CI** on the release branch: `cargo fmt --check`, `clippy -D
    warnings`, `test --workspace`, `audit`, `deny check`, feature matrix
@@ -106,15 +106,16 @@ major releases always use a release branch.
    block; regenerate `Cargo.lock`.
 5. **Security sign-off** if any path under "Security-Sensitive Paths"
    changed since the previous tag.
-6. **Open a release PR** against `main`, titled `release: 0.1.<N>`.
+6. **Open a release PR** against `main`, titled `release: 0.2.<N>`.
    Two core-team approvals required.
 7. **Merge, then tag the merge commit** with an annotated,
-   GPG-signed tag: `git tag -s v0.1.<N> -m "Craton HSM Enterprise 0.1.<N>"`.
-   Push with `git push origin v0.1.<N>`.
+   GPG-signed tag: `git tag -s v0.2.<N> -m "Craton HSM Enterprise 0.2.<N>"`.
+   Push with `git push origin v0.2.<N>`.
 8. **The release workflow** (`.github/workflows/release.yml`) runs on
-   the tag: builds release artefacts, Syft SBOMs (SPDX + CycloneDX),
-   cosign keyless signatures, and SLSA build provenance. Verify the
-   workflow succeeded; inspect artefact signatures with
+   the tag: sets `[workspace.package].version` from the `v*` git tag (and
+   refreshes `Cargo.lock`), builds release artefacts, Syft SBOMs (SPDX +
+   CycloneDX), cosign keyless signatures, and SLSA build provenance. Verify
+   the workflow succeeded; inspect artefact signatures with
    `cosign verify-blob` per [SECURITY.md](SECURITY.md#release-artifact-integrity).
 9. **Publish** the GitHub Release page with the CHANGELOG slice as
    release notes; attach the signed artefacts.
@@ -126,15 +127,15 @@ Hotfix releases (`0.1.<N>.<hotfix>`) follow the same flow from a
 
 ## Backport Policy
 
-We ship only from the latest `0.1.x` by default. Backports are handled
+We ship only from the latest `0.2.x` by default. Backports are handled
 on these rules:
 
 | Class | Eligible Branches | SLA Target |
 |-------|-------------------|------------|
 | Critical security fix (CVSS ≥ 9.0, active exploit or trivial-to-exploit) | All supported branches plus the most recent EOL'd minor in its 12-month maintenance window | Patch released within **7 days** of embargo lift |
-| High security fix (CVSS 7.0–8.9) | Latest `0.1.x` plus the previous minor if still in maintenance | Patch released within **14 days** |
-| Medium / low security fix | Latest `0.1.x` only | Bundled into the next scheduled patch release |
-| Non-security bug fix | Latest `0.1.x` only (community); older minors under commercial contract | Bundled into the next scheduled patch release |
+| High security fix (CVSS 7.0–8.9) | Latest `0.2.x` plus the previous minor if still in maintenance | Patch released within **14 days** |
+| Medium / low security fix | Latest `0.2.x` only | Bundled into the next scheduled patch release |
+| Non-security bug fix | Latest `0.2.x` only (community); older minors under commercial contract | Bundled into the next scheduled patch release |
 | Feature | Never backported; ships on `main` only | N/A |
 
 Community bug fix backports to superseded minors are available only

@@ -1737,6 +1737,22 @@ mod tests {
         )
         .unwrap();
 
+        // Root (e.g. inside Docker) has CAP_DAC_OVERRIDE and ignores 0o500, so
+        // probe whether the OS actually enforces the read-only directory.
+        let probe = dir.path().join(".perm_probe");
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(orig_mode))
+                .unwrap();
+            eprintln!("skipping crash_during_flush_preserves_prior_state: OS ignores 0o500 (root)");
+            return;
+        }
+
         // `record_advance` for a new fingerprint forces a flush; with the
         // parent dir read-only the flush must fail.
         let fp_new = fp_of(b"c1-key-new");

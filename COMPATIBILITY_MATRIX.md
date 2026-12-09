@@ -1,6 +1,6 @@
 # Compatibility Matrix
 
-Supported and tested platforms, toolchains, SDKs, and hardware for `craton-hsm-enterprise 0.1.2`.
+Supported and tested platforms, toolchains, SDKs, and hardware for `craton-hsm-enterprise 0.2.0`.
 
 ## Terminology
 
@@ -9,7 +9,7 @@ Supported and tested platforms, toolchains, SDKs, and hardware for `craton-hsm-e
 - **Best-effort**: Builds are known to work but are not regularly exercised; bugs are triaged as low priority.
 - **Unsupported**: Not covered; issues will be closed as out of scope.
 
-Only the latest `0.1.x` release is supported. See [SUPPORT.md](SUPPORT.md) for the full policy.
+Only the latest `0.2.x` release is supported. See [SUPPORT.md](SUPPORT.md) for the full policy.
 
 > **CI vs. matrix note (2026-04-18)**: `.github/workflows/ci.yml` currently
 > uses GitHub's `ubuntu-latest`, `windows-latest`, and `macos-latest`
@@ -101,7 +101,7 @@ Only SoftHSM is exercised by CI. Other vendor libraries are validated pre-releas
 | `craton-hsm-infineon` | Infineon | SLB 9672 TPM 2.0 | tpm2-tss 4.0+ | 🚧 In progress[^hw] |
 | `craton-hsm-infineon` | Infineon | SLB 9665 TPM 1.2 | — | Unsupported (TPM 1.2 out of scope) |
 
-[^hw]: The `hw` feature is **non-functional** in `0.1.x`. NXP operations return `HsmError::FunctionNotSupported` (`key_import_private` and other `--features hw` paths are stubs). Infineon operations use hardcoded placeholder TPM handles (`0x8100_0001..0x8100_0004`) and placeholder `#[repr(C)]` FFI structs in `src/ffi.rs`; linking against a real `libtss2-esys` is undefined behavior until the FFI wiring lands. Both crates ship `publish = false` in their `Cargo.toml`. See [ROADMAP.md](ROADMAP.md#phase-e1--hardware-vendor-backends-pre-release).
+[^hw]: The `hw` feature is **non-functional** in `0.2.x`. NXP operations return `HsmError::FunctionNotSupported` (`key_import_private` and other `--features hw` paths are stubs). Infineon operations use hardcoded placeholder TPM handles (`0x8100_0001..0x8100_0004`) and placeholder `#[repr(C)]` FFI structs in `src/ffi.rs`; linking against a real `libtss2-esys` is undefined behavior until the FFI wiring lands. Both crates ship `publish = false` in their `Cargo.toml`. See [ROADMAP.md](ROADMAP.md#phase-e1--hardware-vendor-backends-pre-release).
 
 Without the `hw` feature, NXP and Infineon crates build as software stubs on any platform supported by the rest of the workspace. See [BUILDING.md](BUILDING.md#hardware-backend-builds) for SDK acquisition and build steps.
 
@@ -111,7 +111,7 @@ Without the `hw` feature, NXP and Infineon crates build as software stubs on any
 |------|---------|--------|
 | OASIS KMIP | 2.1 (subset — 15 ops) | Wire format tested; **not OASIS-conformant** |
 | OASIS KMIP | 1.4 | Best-effort (intersection with the 2.1 subset only) |
-| OASIS KMIP | 3.0 | Unsupported in `0.1.x` |
+| OASIS KMIP | 3.0 | Unsupported in `0.2.x` |
 
 Implemented operations (15): `Create`, `Get`, `Activate`, `Revoke`, `Destroy`, `Query`, `GetAttributes`, `Register`, `Locate`, `Check`, `AddAttribute`, `ModifyAttribute`, `DeleteAttribute`, `DeriveKey`, `RNG_Retrieve`.
 
@@ -127,7 +127,7 @@ Operations that explicitly return `OperationNotSupported`: `Encrypt`, `Decrypt`,
 | TOTP (MFA) | RFC 6238; SHA-1 and SHA-256 | Supported |
 | Local PIN store | — | Dev/test only; not supported in production |
 
-OCSP and HTTP CRL Distribution Point fetching are not implemented in `0.1.x` (see [SECURITY.md](SECURITY.md)).
+OCSP and HTTP CRL Distribution Point fetching are not implemented in `0.2.x` (see [SECURITY.md](SECURITY.md)).
 
 ## Cluster (`craton-hsm-cluster`)
 

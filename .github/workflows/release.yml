@@ -65,6 +65,18 @@ jobs:
       - name: Install build deps
         run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
 
+      - name: Set workspace crate version from git tag
+        run: |
+          set -euxo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: tag '${GITHUB_REF_NAME}' is not a valid semver vX.Y.Z tag" >&2
+            exit 1
+          fi
+          sed -i -E "0,/^version = \".*\"/s//version = \"${VERSION}\"/" Cargo.toml
+          cargo update --workspace --offline
+          grep -n '^version = ' Cargo.toml
+
       - name: Build release
         run: cargo build --workspace --release
 

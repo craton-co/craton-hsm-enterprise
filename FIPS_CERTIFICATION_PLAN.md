@@ -15,7 +15,7 @@
 | Field | Value |
 |-------|-------|
 | Module Name | Craton HSM Enterprise Cryptographic Module |
-| Module Version | 0.1.2 |
+| Module Version | 0.2.0 |
 | Module Type | Software |
 | Target Security Level | Level 1 (software module) — *target*, not yet achieved |
 | Cryptographic Library | AWS-LC (aws-lc-rs v1.16.2, FIPS-validated under CMVP #4759) |

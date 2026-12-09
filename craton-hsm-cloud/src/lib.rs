@@ -138,6 +138,14 @@ pub mod mock_guard {
     /// - In release builds, if `CRATON_HSM_ACCEPT_MOCK_IN_RELEASE` is not set
     ///   to `"1"` as well.
     pub fn check(component: &str) {
+        #[cfg(test)]
+        let _g = crate::mock_env_lock()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        check_unlocked(component);
+    }
+
+    pub(crate) fn check_unlocked(component: &str) {
         match std::env::var(MOCK_OPT_IN_VAR) {
             Ok(v) if v == "1" => {
                 tracing::warn!(
@@ -228,7 +236,7 @@ mod mock_guard_tests {
     #[test]
     fn gate_fails_closed_without_env_vars() {
         let _g = super::mock_env_lock()
-            .lock()
+            .write()
             .unwrap_or_else(|p| p.into_inner());
         let prev_allow = std::env::var("CRATON_HSM_ALLOW_MOCK").ok();
         let prev_release = std::env::var("CRATON_HSM_ACCEPT_MOCK_IN_RELEASE").ok();
@@ -236,7 +244,7 @@ mod mock_guard_tests {
         std::env::remove_var("CRATON_HSM_ACCEPT_MOCK_IN_RELEASE");
 
         let result = std::panic::catch_unwind(|| {
-            super::mock_guard::check("gate_fails_closed_without_env_vars");
+            super::mock_guard::check_unlocked("gate_fails_closed_without_env_vars");
         });
 
         if let Some(v) = prev_allow {
@@ -263,18 +271,18 @@ fn _enable_mock_for_tests() {
     // poke through a single global Mutex so the writes are at least totally
     // ordered. A real `serial_test` attribute would be preferable but the
     // crate cannot grow new dev-dependencies in this sweep.
-    let _g = mock_env_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let _g = mock_env_lock().write().unwrap_or_else(|p| p.into_inner());
     std::env::set_var("CRATON_HSM_ALLOW_MOCK", "1");
     // Release-mode test builds (`cargo test --release`) also need the
     // second-gate opt-in introduced in audit finding M3/M4/M5.
     std::env::set_var("CRATON_HSM_ACCEPT_MOCK_IN_RELEASE", "1");
 }
 
-/// Global mutex guarding any mutation of the `CRATON_HSM_*` env vars from
+/// Global RwLock guarding any mutation/read of `CRATON_HSM_*` env vars from
 /// inside tests. Exposed via accessor so tests in the env-clearing path can
 /// share it. Compiled under `cfg(test)` only.
 #[cfg(test)]
-pub(crate) fn mock_env_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+pub(crate) fn mock_env_lock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<std::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::RwLock::new(()))
 }

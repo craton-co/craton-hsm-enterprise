@@ -6,11 +6,12 @@ This document explains how to get help with `craton-hsm-enterprise`, what the co
 
 | Version | Community Support | Security Fixes | Notes |
 |---------|-------------------|----------------|-------|
-| `0.1.x` (latest patch) | Yes | Yes | Only the most recent `0.1.x` release is supported |
-| `0.1.x` (superseded) | No | No | Upgrade to the latest `0.1.x` |
+| `0.2.x` (latest patch) | Yes | Yes | Only the most recent `0.2.x` release is supported |
+| `0.2.x` (superseded) | No | No | Upgrade to the latest `0.2.x` |
+| `0.1.x` | Maintenance | Yes | Security fixes only (12-month maintenance window) |
 | `0.0.x` / pre-release | No | No | Not released; do not use |
 
-We ship security fixes against the latest `0.1.x` line only. Backports to older minor versions are available only under a commercial support contract.
+We ship security fixes against the latest `0.2.x` line (and `0.1.x` during its maintenance window). Backports to older minor versions are available only under a commercial support contract.
 
 ## Where to Ask
 
@@ -72,7 +73,7 @@ The software is licensed under the GNU Affero General Public License v3.0 (AGPL-
 
 A well-formed bug report is the fastest route to a fix. Please include:
 
-- **Crate and version** (e.g., `craton-hsm-auth 0.1.1`).
+- **Crate and version** (e.g., `craton-hsm-auth 0.2.0`).
 - **Exact cargo command** used (`cargo build -p craton-hsm-awslc --features fips`).
 - **Rust toolchain** (`rustc --version`, `cargo --version`).
 - **Platform** (OS, kernel, architecture, containerized?).

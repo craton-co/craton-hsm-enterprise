@@ -74,8 +74,11 @@ fn subkey_is_master_bound() {
 ///
 /// We snapshot/restore the env vars so this test does not clobber
 /// the rest of the suite, then assert the constructor panics.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn mock_gate_fails_closed_without_env() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let prev_allow = std::env::var("CRATON_HSM_ALLOW_MOCK").ok();
     let prev_release = std::env::var("CRATON_HSM_ACCEPT_MOCK_IN_RELEASE").ok();
     std::env::remove_var("CRATON_HSM_ALLOW_MOCK");
@@ -107,6 +110,7 @@ fn azure_restore_requires_master_key() {
         MockAzureKvShim,
     };
     use std::sync::Arc;
+    let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     std::env::set_var("CRATON_HSM_ALLOW_MOCK", "1");
     std::env::set_var("CRATON_HSM_ACCEPT_MOCK_IN_RELEASE", "1");
     let mk = |name: &str, master| {
@@ -151,6 +155,7 @@ fn default_acl_is_deny_end_to_end() {
     use craton_hsm_cloud::azure_shim::{
         AzureKeyType, AzureKvOperation, AzureKvShim, MockAzureKvShim,
     };
+    let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     std::env::set_var("CRATON_HSM_ALLOW_MOCK", "1");
     std::env::set_var("CRATON_HSM_ACCEPT_MOCK_IN_RELEASE", "1");
     let aws = MockAwsHsmShim::with_cluster_id("h20-aws");
