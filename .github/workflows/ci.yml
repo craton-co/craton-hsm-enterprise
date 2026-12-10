@@ -254,7 +254,7 @@ jobs:
       - name: Install build deps
         run: sudo apt-get update && sudo apt-get install -y cmake golang nasm
       - name: Run cargo-semver-checks
-        uses: obi1kenobi/cargo-semver-checks-action@7272cc2caa468d3e009a2b0a9cc366839348237b # v2.6
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
         with:
           # Allow informational mode for now; flip to fail-on-break once the
           # API surface stabilises (post-0.x).
