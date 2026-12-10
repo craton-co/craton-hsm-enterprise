@@ -450,7 +450,7 @@ dependencies = [
  "p521",
  "parking_lot",
  "pbkdf2",
- "rand 0.8.6",
+ "rand 0.8.8",
  "rand_core 0.10.1",
  "redb",
  "rsa",
@@ -487,7 +487,7 @@ dependencies = [
  "p256",
  "parking_lot",
  "pbkdf2",
- "rand 0.8.6",
+ "rand 0.9.4",
  "reqwest",
  "rsa",
  "serde",
@@ -512,7 +512,7 @@ dependencies = [
  "fs2",
  "hmac 0.12.1",
  "parking_lot",
- "rand 0.8.6",
+ "rand 0.9.4",
  "rsa",
  "sha2 0.10.9",
  "tempfile",
@@ -543,7 +543,7 @@ dependencies = [
  "hmac 0.12.1",
  "nix",
  "parking_lot",
- "rand 0.8.6",
+ "rand 0.9.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -560,7 +560,7 @@ dependencies = [
  "dashmap",
  "hmac 0.12.1",
  "parking_lot",
- "rand 0.8.6",
+ "rand 0.9.4",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -587,7 +587,7 @@ dependencies = [
  "hkdf",
  "p256",
  "p384",
- "rand 0.8.6",
+ "rand 0.9.4",
  "rsa",
  "sha2 0.10.9",
  "subtle",
@@ -613,7 +613,7 @@ dependencies = [
  "dashmap",
  "hex",
  "hkdf",
- "rand 0.8.6",
+ "rand 0.9.4",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -671,7 +671,7 @@ dependencies = [
  "p384",
  "p521",
  "parking_lot",
- "rand 0.8.6",
+ "rand 0.9.4",
  "rsa",
  "sha2 0.10.9",
  "tracing",
@@ -1936,7 +1936,7 @@ dependencies = [
  "num-integer",
  "num-iter",
  "num-traits",
- "rand 0.8.6",
+ "rand 0.8.8",
  "smallvec",
  "zeroize",
 ]
@@ -2347,9 +2347,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
-version = "0.8.6"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
+checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha 0.3.1",
